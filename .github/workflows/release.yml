@@ -35,18 +35,17 @@ jobs:
         id: meta
         run: |
           VERSION=$(sed -nE 's/^version = "([^"]+)".*/\1/p' Cargo.toml | head -n1 | tr -d '\r')
-          BUILD=$(sed -nE 's/.*PLUGIN_BUILD: u32 = ([0-9]+).*/\1/p' src/lib.rs | head -n1 | tr -d '\r')
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF_NAME}"
           else
-            TAG="v${VERSION}-build.${BUILD}"
+            TAG="v${VERSION}"
           fi
           mkdir -p dist
           cp target/wasm32-wasip3/release/nxtrade.wasm dist/nxtrade.wasm
           (cd dist && sha256sum nxtrade.wasm > nxtrade.wasm.sha256)
           HASH=$(cut -d' ' -f1 dist/nxtrade.wasm.sha256)
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "name=NXTrade v${VERSION} (build ${BUILD})" >> "$GITHUB_OUTPUT"
+          echo "name=NXTrade v${VERSION}" >> "$GITHUB_OUTPUT"
           echo "sha256=${HASH}" >> "$GITHUB_OUTPUT"
 
       - name: Publish GitHub Release
@@ -57,6 +56,7 @@ jobs:
           name: ${{ steps.meta.outputs.name }}
           prerelease: false
           make_latest: "true"
+          generate_release_notes: true
           body: |
             Automated WASM build for Pumpkin `0.3.0+`. Requires `nxcore.wasm`.
 

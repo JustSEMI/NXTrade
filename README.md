@@ -4,7 +4,7 @@ English | [Bahasa Indonesia](README.id.md)
 
 Anti-dupe player-to-player item trading for Pumpkin `0.3.0+`, by **JustSEMI**. Requires **`NXCore`**.
 
-- Version: `v0.1.0` (build `3`) | License: MIT | Target: `wasm32-wasip3`
+- License: MIT | Target: `wasm32-wasip3`
 - Permissions: `nxtrade:use` (allow), `nxtrade:admin` (OP level 2)
 - Protection: read-only `9x6` GUI with locked inventory slots (no items placed into shared containers), click/drag/drop/swap cancellation during trades, NBT fingerprint verification before transfer, countdown lock after both players ready, rollback on clear failure, and `trade.log` audit logging.
 
@@ -25,7 +25,7 @@ Generated at `plugins/data/nxtrade/config.toml`. Defaults to `lang = "en"` (set 
 ## Install
 
 ```sh
-cargo build --release
+cargo build --release --target wasm32-wasip3
 ```
 
 Copy `nxtrade.wasm` and `nxcore.wasm` into `<server>/plugins/`, then restart Pumpkin.
