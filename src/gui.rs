@@ -13,11 +13,11 @@ use crate::trade::{
 };
 
 pub const TITLE_CHARCOAL: RgbColor = RgbColor { r: 0x35, g: 0x31, b: 0x2C };
-pub const COLOR_CREAM: RgbColor = RgbColor { r: 0xD9, g: 0xD2, b: 0xC5 };
-pub const COLOR_ACCENT: RgbColor = RgbColor { r: 0xF2, g: 0xC9, b: 0x4C };
-pub const COLOR_DONE: RgbColor = RgbColor { r: 0x7A, g: 0xC2, b: 0x6F };
-pub const COLOR_MUTED: RgbColor = RgbColor { r: 0xA6, g: 0x9E, b: 0x92 };
-pub const COLOR_WARN: RgbColor = RgbColor { r: 0xE0, g: 0x6C, b: 0x5A };
+pub const COLOR_CREAM: RgbColor = RgbColor { r: 0xF4, g: 0xF2, b: 0xF8 };
+pub const COLOR_ACCENT: RgbColor = RgbColor { r: 0xB7, g: 0x84, b: 0xF7 };
+pub const COLOR_DONE: RgbColor = RgbColor { r: 0x86, g: 0xE0, b: 0xA3 };
+pub const COLOR_MUTED: RgbColor = RgbColor { r: 0x9C, g: 0x94, b: 0xA8 };
+pub const COLOR_WARN: RgbColor = RgbColor { r: 0xF2, g: 0x7D, b: 0x8F };
 
 fn rgb_text(text: &str, color: RgbColor) -> TextComponent {
     TextComponent::text(text).color_rgb(color).italic(false)
@@ -46,8 +46,70 @@ pub struct TradeView<'a> {
     pub self_ready: bool,
     pub partner_ready: bool,
     pub phase: SessionPhase,
-    pub self_previews: &'a [ItemStack],
-    pub partner_previews: &'a [ItemStack],
+    pub self_previews: &'a [Option<ItemStack>],
+    pub partner_previews: &'a [Option<ItemStack>],
+}
+
+pub async fn build_timer_slot(lang: Lang, phase: SessionPhase) -> ItemStack {
+    let (timer_key, timer_count, timer_title, timer_lore) = match phase {
+        SessionPhase::Negotiating => (
+            "clock",
+            1u8,
+            rgb_text(tr(lang, "Reviewing Offers", "Meninjau Tawaran"), COLOR_ACCENT),
+            vec![rgb_text(
+                tr(
+                    lang,
+                    "Both players must press Ready.",
+                    "Kedua pemain harus menekan Siap.",
+                ),
+                COLOR_MUTED,
+            )],
+        ),
+        SessionPhase::Countdown(secs) => (
+            "clock",
+            secs.max(1),
+            TextComponent::text(&format!(
+                "{}: {}s",
+                tr(lang, "Completing in", "Selesai dalam"),
+                secs
+            ))
+            .color_rgb(COLOR_DONE)
+            .bold(true)
+            .italic(false),
+            vec![rgb_text(
+                tr(
+                    lang,
+                    "Click Ready again or edit offers to stop.",
+                    "Klik Siap lagi atau ubah tawaran untuk batal.",
+                ),
+                COLOR_CREAM,
+            )],
+        ),
+        SessionPhase::Committing => (
+            "lime_concrete",
+            1u8,
+            TextComponent::text(tr(lang, "Finalizing Trade...", "Menyelesaikan Trade..."))
+                .color_rgb(COLOR_DONE)
+                .bold(true)
+                .italic(false),
+            vec![],
+        ),
+    };
+    ui_item(timer_key, timer_count, timer_title, timer_lore).await
+}
+
+pub async fn update_trade_timer(inv: &Inventory, lang: Lang, phase: SessionPhase) {
+    let divider_key = match phase {
+        SessionPhase::Countdown(_) => "yellow_stained_glass_pane",
+        SessionPhase::Committing => "lime_stained_glass_pane",
+        _ => "brown_stained_glass_pane",
+    };
+    let divider_pane = pane(divider_key, " ").await;
+    for s in DIVIDER_SLOTS {
+        inv.set_item(s, Some(divider_pane.clone().await)).await;
+    }
+    inv.set_item(SLOT_HEADER_TIMER, Some(build_timer_slot(lang, phase).await))
+        .await;
 }
 
 pub async fn build_trade_slots(view: &TradeView<'_>) -> Vec<Option<ItemStack>> {
@@ -88,6 +150,9 @@ pub async fn build_trade_slots(view: &TradeView<'_>) -> Vec<Option<ItemStack>> {
         slots[s as usize] = Some(partner_status_pane.clone().await);
     }
 
+    let self_count = view.self_previews.iter().filter(|p| p.is_some()).count();
+    let partner_count = view.partner_previews.iter().filter(|p| p.is_some()).count();
+
     slots[SLOT_HEADER_SELF as usize] = Some(
         ui_item(
             "emerald",
@@ -98,9 +163,8 @@ pub async fn build_trade_slots(view: &TradeView<'_>) -> Vec<Option<ItemStack>> {
                 .italic(false),
             vec![rgb_text(
                 &format!(
-                    "{}: {}/16",
+                    "{}: {self_count}/16",
                     tr(view.lang, "Offered slots", "Slot ditawarkan"),
-                    view.self_previews.len()
                 ),
                 COLOR_CREAM,
             )],
@@ -122,9 +186,8 @@ pub async fn build_trade_slots(view: &TradeView<'_>) -> Vec<Option<ItemStack>> {
             .italic(false),
             vec![rgb_text(
                 &format!(
-                    "{}: {}/16",
+                    "{}: {partner_count}/16",
                     tr(view.lang, "Offered slots", "Slot ditawarkan"),
-                    view.partner_previews.len()
                 ),
                 COLOR_MUTED,
             )],
@@ -132,63 +195,18 @@ pub async fn build_trade_slots(view: &TradeView<'_>) -> Vec<Option<ItemStack>> {
         .await,
     );
 
-    let (timer_key, timer_count, timer_title, timer_lore) = match view.phase {
-        SessionPhase::Negotiating => (
-            "clock",
-            1u8,
-            rgb_text(tr(view.lang, "Reviewing Offers", "Meninjau Tawaran"), COLOR_ACCENT),
-            vec![rgb_text(
-                tr(
-                    view.lang,
-                    "Both players must press Ready.",
-                    "Kedua pemain harus menekan Siap.",
-                ),
-                COLOR_MUTED,
-            )],
-        ),
-        SessionPhase::Countdown(secs) => (
-            "clock",
-            secs.max(1),
-            TextComponent::text(&format!(
-                "{}: {}s",
-                tr(view.lang, "Completing in", "Selesai dalam"),
-                secs
-            ))
-            .color_rgb(COLOR_DONE)
-            .bold(true)
-            .italic(false),
-            vec![rgb_text(
-                tr(
-                    view.lang,
-                    "Click Ready again or edit offers to stop.",
-                    "Klik Siap lagi atau ubah tawaran untuk batal.",
-                ),
-                COLOR_CREAM,
-            )],
-        ),
-        SessionPhase::Committing => (
-            "lime_concrete",
-            1u8,
-            TextComponent::text(tr(view.lang, "Finalizing Trade...", "Menyelesaikan Trade..."))
-                .color_rgb(COLOR_DONE)
-                .bold(true)
-                .italic(false),
-            vec![],
-        ),
-    };
-    slots[SLOT_HEADER_TIMER as usize] =
-        Some(ui_item(timer_key, timer_count, timer_title, timer_lore).await);
+    slots[SLOT_HEADER_TIMER as usize] = Some(build_timer_slot(view.lang, view.phase).await);
 
-    // Leave empty offer slots blank so players clearly see available space.
+    // Leave empty offer slots blank and preserve slot positions.
     for (idx, &slot) in OWN_OFFER_SLOTS.iter().enumerate() {
-        if let Some(preview) = view.self_previews.get(idx) {
+        if let Some(Some(preview)) = view.self_previews.get(idx) {
             slots[slot as usize] = Some(preview.clone().await);
         } else {
             slots[slot as usize] = None;
         }
     }
     for (idx, &slot) in PARTNER_OFFER_SLOTS.iter().enumerate() {
-        if let Some(preview) = view.partner_previews.get(idx) {
+        if let Some(Some(preview)) = view.partner_previews.get(idx) {
             slots[slot as usize] = Some(preview.clone().await);
         } else {
             slots[slot as usize] = None;

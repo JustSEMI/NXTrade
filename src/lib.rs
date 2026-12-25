@@ -1,28 +1,30 @@
 mod config;
 mod gui;
+mod richtext;
 mod trade;
 
-use std::collections::HashMap;
-use std::fs::OpenOptions;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use pumpkin_plugin_api::{
-    Context, EventHandler, EventPriority, EventRef, Inventory, ItemStack, Plugin,
-    PluginMetadata, Result, Screen, Server, TextComponent,
+    Context, EventHandler, EventPriority, EventRef, Inventory, ItemStack, Plugin, PluginMetadata,
+    Result, Screen, Server, TextComponent,
     command::{
-        Arg, ArgumentType, Command, CommandError, CommandNode, CommandSender, ConsumedArgs,
-        StringType,
+        Arg, ArgumentType, Command, CommandError, CommandNode, CommandSender, CommandSuggestion,
+        CommandSuggestions, ConsumedArgs, StringType, SuggestionRequest,
     },
-    commands::CommandHandler,
+    commands::{CommandHandler, CommandSuggestionHandler},
     common::{GameMode, RgbColor},
     events::{
-        InventoryClickEvent, InventoryCloseEvent, InventoryDragEvent, PlayerChangeWorldEvent,
-        PlayerDeathEvent, PlayerDropItemEvent, PlayerKickEvent, PlayerLeaveEvent,
-        PlayerSwapHandsEvent, PlayerTeleportEvent,
+        EntityPickupItemEvent, InventoryClickEvent, InventoryCloseEvent, InventoryDragEvent,
+        InventoryInteractEvent, InventoryOpenEvent, PlayerChangeWorldEvent,
+        PlayerCommandPreprocessEvent, PlayerDeathEvent, PlayerDropItemEvent, PlayerInteractEvent,
+        PlayerKickEvent, PlayerLeaveEvent, PlayerSwapHandsEvent, PlayerTeleportEvent,
     },
     host::common::{ClickType, NbtTag, NbtTree},
     host::sounds::{Sound, SoundCategory},
@@ -31,35 +33,38 @@ use pumpkin_plugin_api::{
     register_plugin, scheduler,
     uuid::Uuid,
 };
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::config::{Lang, TradeConfig, load_or_create_config, tr};
 use crate::gui::{
     COLOR_ACCENT, COLOR_CREAM, COLOR_DONE, COLOR_MUTED, COLOR_WARN, TradeView, build_trade_slots,
-    create_trade_gui,
+    create_trade_gui, update_trade_timer,
 };
 use crate::trade::{
     OWN_OFFER_SLOTS, OfferToggleResult, ReadyChangeResult, SLOT_CANCEL, SLOT_CLEAR, SLOT_READY,
-    SessionPhase, clear_offer_slots, format_audit_line, has_unique_slots, is_item_allowed,
-    normalize_item_key, plan_transfer_slots, raw_slot_to_storage_slot, set_ready_state,
-    toggle_offer_slot, try_begin_commit, within_distance,
+    SessionPhase, Sha256, clear_offer_slots, format_audit_line, has_unique_slots,
+    is_item_allowed_set, is_shulker_box, normalize_item_key, plan_transfer_slots,
+    raw_slot_to_storage_slot, set_ready_state, toggle_offer_slot, try_begin_commit,
+    within_distance,
 };
 
 type UuidKey = (u64, u64);
 
 const PLUGIN_AUTHOR: &str = "JustSEMI";
 const PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const PLUGIN_BUILD: u32 = 3;
 const PERM_USE: &str = "nxtrade:use";
 const PERM_ADMIN: &str = "nxtrade:admin";
 const MAX_NBT_FP_DEPTH: usize = 64;
+const MAX_NBT_VISITED_NODES: usize = 8_192;
+const MAX_AUDIT_LOG_BYTES: u64 = 2 * 1024 * 1024;
+const GUI_OPEN_GUARD_TICKS: u64 = 3;
 
 struct OfferedItem {
     storage_slot: u32,
     item_key: String,
     count: u32,
-    nbt_fp: Vec<u8>,
-    nbt_tree: NbtTree,
+    nbt_fp: [u8; 32],
+    nbt_tree: Arc<NbtTree>,
 }
 
 struct TradeSide {
@@ -69,11 +74,14 @@ struct TradeSide {
     offers: Vec<OfferedItem>,
     ready: bool,
     gui_inv: Option<Arc<Inventory>>,
+    gui_gen: u64,
+    opening: bool,
 }
 
 struct TradeSession {
     phase: SessionPhase,
     countdown_gen: u64,
+    render_gen: u64,
     a: TradeSide,
     b: TradeSide,
 }
@@ -97,6 +105,16 @@ impl TradeSession {
                 &mut self.b,
                 &mut self.a,
             ))
+        } else {
+            None
+        }
+    }
+
+    fn side(&self, key: &UuidKey) -> Option<&TradeSide> {
+        if &self.a.key == key {
+            Some(&self.a)
+        } else if &self.b.key == key {
+            Some(&self.b)
         } else {
             None
         }
@@ -130,14 +148,33 @@ impl TradeState {
     }
 }
 
-static CONFIG: LazyLock<Mutex<TradeConfig>> =
-    LazyLock::new(|| Mutex::new(TradeConfig::default()));
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ContainerMode {
+    None,
+    ItemCompound,
+    ItemIdList,
+}
+
+static CONFIG: LazyLock<Mutex<Arc<TradeConfig>>> =
+    LazyLock::new(|| Mutex::new(Arc::new(TradeConfig::default())));
 static DATA_DIR: LazyLock<Mutex<Option<PathBuf>>> = LazyLock::new(|| Mutex::new(None));
 static STATE: LazyLock<Mutex<TradeState>> = LazyLock::new(|| Mutex::new(TradeState::new()));
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_GUI_GEN: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_TRADE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-fn current_config() -> TradeConfig {
-    CONFIG.lock().map(|c| c.clone()).unwrap_or_default()
+fn sync_active_count(st: &TradeState) {
+    ACTIVE_TRADE_COUNT.store(st.player_session.len(), Ordering::Relaxed);
+}
+
+fn current_config() -> Option<Arc<TradeConfig>> {
+    match CONFIG.lock() {
+        Ok(guard) => Some(Arc::clone(&guard)),
+        Err(_) => {
+            error!("NXTrade CONFIG mutex is poisoned; blocking trade operations.");
+            None
+        }
+    }
 }
 
 fn current_data_dir() -> Option<PathBuf> {
@@ -160,166 +197,263 @@ fn now_unix_secs() -> u64 {
 }
 
 fn rgb_text(text: &str, color: RgbColor) -> TextComponent {
-    TextComponent::text(text).color_rgb(color).italic(false)
+    TextComponent::text(text).color_rgb(color).bold(false).italic(false)
+}
+
+fn styled_text(raw: &str, default_color: RgbColor) -> TextComponent {
+    let base = crate::richtext::HexRgb {
+        r: default_color.r,
+        g: default_color.g,
+        b: default_color.b,
+    };
+    let spans = crate::richtext::parse_styled_spans(raw, base);
+    let mut root = TextComponent::text("").bold(false).italic(false);
+    for span in spans {
+        root = root.add_child(
+            TextComponent::text(&span.text)
+                .color_rgb(RgbColor {
+                    r: span.color.r,
+                    g: span.color.g,
+                    b: span.color.b,
+                })
+                .bold(span.bold)
+                .italic(span.italic),
+        );
+    }
+    root
 }
 
 fn play_sound(player: &Player, sound: Sound, vol: f32, pitch: f32) {
-    if current_config().sounds_enabled {
+    if current_config().is_some_and(|c| c.sounds_enabled) {
         player.play_sound(sound, SoundCategory::Ui, vol, pitch);
     }
 }
 
 fn is_in_trade(key: &UuidKey) -> bool {
+    if ACTIVE_TRADE_COUNT.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    // Fail closed if STATE mutex is poisoned during active trades.
     STATE
         .lock()
         .map(|st| st.player_session.contains_key(key))
-        .unwrap_or(false)
+        .unwrap_or(true)
 }
 
-fn nbt_tree_fingerprint(tree: &NbtTree) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(64);
-    hash_nbt_node(tree, tree.root, 0, &mut out)?;
-    Some(out)
+fn is_allowed_trade_command(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_start_matches('/');
+    let lower = trimmed.to_ascii_lowercase();
+    let mut parts = lower.split_whitespace();
+    let Some(root) = parts.next() else {
+        return false;
+    };
+    if root != "trade" && root != "nxtrade" {
+        return false;
+    }
+    matches!(parts.next(), Some("cancel" | "help" | "version" | "ver")) && parts.next().is_none()
 }
 
-fn hash_nbt_node(tree: &NbtTree, idx: u32, depth: usize, out: &mut Vec<u8>) -> Option<()> {
-    if depth > MAX_NBT_FP_DEPTH {
+fn nbt_tree_fingerprint(tree: &NbtTree) -> Option<[u8; 32]> {
+    let mut hasher = Sha256::new();
+    let mut budget = MAX_NBT_VISITED_NODES;
+    hash_nbt_node(tree, tree.root, 0, &mut budget, &mut hasher)?;
+    Some(hasher.finalize())
+}
+
+fn hash_nbt_node(
+    tree: &NbtTree,
+    idx: u32,
+    depth: usize,
+    budget: &mut usize,
+    hasher: &mut Sha256,
+) -> Option<()> {
+    if depth > MAX_NBT_FP_DEPTH || *budget == 0 {
         return None;
     }
+    *budget -= 1;
     let tag = tree.tags.get(idx as usize)?;
     match tag {
         NbtTag::Byte(v) => {
-            out.push(1);
-            out.push(*v as u8);
+            hasher.update(&[1, *v as u8]);
         }
         NbtTag::Short(v) => {
-            out.push(2);
-            out.extend_from_slice(&v.to_le_bytes());
+            hasher.update(&[2]);
+            hasher.update(&v.to_le_bytes());
         }
         NbtTag::Int(v) => {
-            out.push(3);
-            out.extend_from_slice(&v.to_le_bytes());
+            hasher.update(&[3]);
+            hasher.update(&v.to_le_bytes());
         }
         NbtTag::Long(v) => {
-            out.push(4);
-            out.extend_from_slice(&v.to_le_bytes());
+            hasher.update(&[4]);
+            hasher.update(&v.to_le_bytes());
         }
         NbtTag::Float(v) => {
-            out.push(5);
-            out.extend_from_slice(&v.to_bits().to_le_bytes());
+            hasher.update(&[5]);
+            hasher.update(&v.to_bits().to_le_bytes());
         }
         NbtTag::Double(v) => {
-            out.push(6);
-            out.extend_from_slice(&v.to_bits().to_le_bytes());
+            hasher.update(&[6]);
+            hasher.update(&v.to_bits().to_le_bytes());
         }
         NbtTag::ByteArray(vals) => {
-            out.push(7);
-            out.extend_from_slice(&(vals.len() as u32).to_le_bytes());
+            hasher.update(&[7]);
+            hasher.update(&(vals.len() as u32).to_le_bytes());
             for v in vals {
-                out.push(*v as u8);
+                hasher.update(&[*v as u8]);
             }
         }
         NbtTag::StringTag(s) => {
-            out.push(8);
-            out.extend_from_slice(&(s.len() as u32).to_le_bytes());
-            out.extend_from_slice(s.as_bytes());
+            hasher.update(&[8]);
+            hasher.update(&(s.len() as u32).to_le_bytes());
+            hasher.update(s.as_bytes());
         }
         NbtTag::ListTag(items) => {
-            out.push(9);
-            out.extend_from_slice(&(items.len() as u32).to_le_bytes());
+            hasher.update(&[9]);
+            hasher.update(&(items.len() as u32).to_le_bytes());
             for &child in items {
-                hash_nbt_node(tree, child, depth + 1, out)?;
+                hash_nbt_node(tree, child, depth + 1, budget, hasher)?;
             }
         }
         NbtTag::Compound(entries) => {
-            out.push(10);
+            hasher.update(&[10]);
             let mut sorted: Vec<(&str, u32)> = entries
                 .iter()
                 .map(|e| (e.key.as_str(), e.value))
                 .collect();
             sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
-            out.extend_from_slice(&(sorted.len() as u32).to_le_bytes());
+            hasher.update(&(sorted.len() as u32).to_le_bytes());
             for (key, child) in sorted {
-                out.extend_from_slice(&(key.len() as u32).to_le_bytes());
-                out.extend_from_slice(key.as_bytes());
-                hash_nbt_node(tree, child, depth + 1, out)?;
+                hasher.update(&(key.len() as u32).to_le_bytes());
+                hasher.update(key.as_bytes());
+                hash_nbt_node(tree, child, depth + 1, budget, hasher)?;
             }
         }
         NbtTag::IntArray(vals) => {
-            out.push(11);
-            out.extend_from_slice(&(vals.len() as u32).to_le_bytes());
+            hasher.update(&[11]);
+            hasher.update(&(vals.len() as u32).to_le_bytes());
             for v in vals {
-                out.extend_from_slice(&v.to_le_bytes());
+                hasher.update(&v.to_le_bytes());
             }
         }
         NbtTag::LongArray(vals) => {
-            out.push(12);
-            out.extend_from_slice(&(vals.len() as u32).to_le_bytes());
+            hasher.update(&[12]);
+            hasher.update(&(vals.len() as u32).to_le_bytes());
             for v in vals {
-                out.extend_from_slice(&v.to_le_bytes());
+                hasher.update(&v.to_le_bytes());
             }
         }
     }
     Some(())
 }
 
-fn nbt_contains_blacklisted_item(tree: &NbtTree, blacklist: &[String]) -> bool {
-    if blacklist.is_empty() {
+fn is_disallowed_item_id(raw_id: &str, block_shulkers: bool, blacklist: &HashSet<String>) -> bool {
+    let norm = normalize_item_key(raw_id);
+    if block_shulkers && is_shulker_box(&norm) {
+        return true;
+    }
+    blacklist.contains(&norm)
+}
+
+fn nbt_contains_blacklisted_item(
+    tree: &NbtTree,
+    block_shulkers: bool,
+    blacklist: &HashSet<String>,
+) -> bool {
+    if !block_shulkers && blacklist.is_empty() {
         return false;
     }
-    let normalized: Vec<String> = blacklist.iter().map(|s| normalize_item_key(s)).collect();
-    check_nbt_node_for_blacklist(tree, tree.root, 0, false, &normalized)
+    let mut budget = MAX_NBT_VISITED_NODES;
+    check_nbt_node_for_blacklist(
+        tree,
+        tree.root,
+        0,
+        ContainerMode::None,
+        &mut budget,
+        block_shulkers,
+        blacklist,
+    )
 }
 
 fn check_nbt_node_for_blacklist(
     tree: &NbtTree,
     idx: u32,
     depth: usize,
-    in_container: bool,
-    blacklist: &[String],
+    mode: ContainerMode,
+    budget: &mut usize,
+    block_shulkers: bool,
+    blacklist: &HashSet<String>,
 ) -> bool {
-    if depth > MAX_NBT_FP_DEPTH {
+    if depth > MAX_NBT_FP_DEPTH || *budget == 0 {
         return true;
     }
+    *budget -= 1;
     let Some(tag) = tree.tags.get(idx as usize) else {
         return false;
     };
     match tag {
-        NbtTag::ListTag(items) => items
-            .iter()
-            .any(|&child| check_nbt_node_for_blacklist(tree, child, depth + 1, in_container, blacklist)),
+        NbtTag::StringTag(raw_id) if mode == ContainerMode::ItemIdList => {
+            is_disallowed_item_id(raw_id, block_shulkers, blacklist)
+        }
+        NbtTag::ListTag(items) => items.iter().any(|&child| {
+            check_nbt_node_for_blacklist(
+                tree,
+                child,
+                depth + 1,
+                mode,
+                budget,
+                block_shulkers,
+                blacklist,
+            )
+        }),
         NbtTag::Compound(entries) => {
             for entry in entries {
                 let key = entry.key.as_str();
-                if in_container
+                if mode == ContainerMode::ItemCompound
                     && key == "id"
                     && let Some(NbtTag::StringTag(raw_id)) = tree.tags.get(entry.value as usize)
+                    && is_disallowed_item_id(raw_id, block_shulkers, blacklist)
                 {
-                    let norm_id = normalize_item_key(raw_id);
-                    if blacklist.iter().any(|b| b == &norm_id) {
-                        return true;
-                    }
+                    return true;
                 }
-                let next_in_container = match key {
+                let next_mode = match key {
                     "minecraft:container"
                     | "container"
                     | "minecraft:bundle_contents"
                     | "bundle_contents"
+                    | "minecraft:charged_projectiles"
+                    | "charged_projectiles"
+                    | "minecraft:use_remainder"
+                    | "use_remainder"
                     | "Items"
-                    | "items" => true,
+                    | "items"
+                    | "Item"
+                    | "item"
+                    | "Book"
+                    | "book"
+                    | "ArmorItems"
+                    | "HandItems"
+                    | "equipment" => ContainerMode::ItemCompound,
+                    "minecraft:pot_decorations" | "pot_decorations" => ContainerMode::ItemIdList,
                     "minecraft:custom_data"
                     | "custom_data"
                     | "minecraft:block_entity_data"
                     | "BlockEntityTag"
-                    | "block_entity_data" => false,
-                    "item" | "components" | "tag" => in_container,
-                    _ => false,
+                    | "block_entity_data"
+                    | "minecraft:entity_data"
+                    | "entity_data"
+                    | "minecraft:bucket_entity_data"
+                    | "bucket_entity_data" => ContainerMode::None,
+                    "components" | "tag" => mode,
+                    _ => ContainerMode::None,
                 };
                 if check_nbt_node_for_blacklist(
                     tree,
                     entry.value,
                     depth + 1,
-                    next_in_container,
+                    next_mode,
+                    budget,
+                    block_shulkers,
                     blacklist,
                 ) {
                     return true;
@@ -334,18 +468,19 @@ fn check_nbt_node_for_blacklist(
 async fn snapshot_item_for_offer(
     storage_slot: u32,
     item: &ItemStack,
-    blacklist: &[String],
+    block_shulkers: bool,
+    blacklist: &HashSet<String>,
 ) -> std::result::Result<OfferedItem, &'static str> {
     let item_key = normalize_item_key(&item.get_registry_key().await);
     let count = u32::from(item.get_count().await);
-    if item_key.is_empty() || count == 0 {
-        return Err("invalid");
+    if !is_item_allowed_set(&item_key, block_shulkers, blacklist) || count == 0 {
+        return Err("blacklisted");
     }
     let tree = match item.to_nbt().await {
         Ok(Some(tree)) => tree,
         _ => return Err("invalid"),
     };
-    if nbt_contains_blacklisted_item(&tree, blacklist) {
+    if nbt_contains_blacklisted_item(&tree, block_shulkers, blacklist) {
         return Err("blacklisted");
     }
     let nbt_fp = nbt_tree_fingerprint(&tree).ok_or("invalid")?;
@@ -356,24 +491,38 @@ async fn snapshot_item_for_offer(
         item_key,
         count,
         nbt_fp,
-        nbt_tree: tree,
+        nbt_tree: Arc::new(tree),
     })
 }
 
-async fn verify_item_matches(item: &ItemStack, item_key: &str, count: u32, nbt_fp: &[u8]) -> Option<ItemStack> {
+async fn verify_item_matches(
+    item: &ItemStack,
+    item_key: &str,
+    count: u32,
+    nbt_fp: &[u8; 32],
+    block_shulkers: bool,
+    blacklist: &HashSet<String>,
+) -> std::result::Result<ItemStack, &'static str> {
     let live_key = normalize_item_key(&item.get_registry_key().await);
     let live_count = u32::from(item.get_count().await);
     if live_key != item_key || live_count != count {
-        return None;
+        return Err("changed");
+    }
+    if !is_item_allowed_set(&live_key, block_shulkers, blacklist) {
+        return Err("blacklisted");
     }
     let tree = match item.to_nbt().await {
         Ok(Some(tree)) => tree,
-        _ => return None,
+        _ => return Err("changed"),
     };
-    if nbt_tree_fingerprint(&tree)? != nbt_fp {
-        return None;
+    if nbt_contains_blacklisted_item(&tree, block_shulkers, blacklist) {
+        return Err("blacklisted");
     }
-    Some(item.clone().await)
+    let live_fp = nbt_tree_fingerprint(&tree).ok_or("changed")?;
+    if &live_fp != nbt_fp {
+        return Err("changed");
+    }
+    Ok(item.clone().await)
 }
 
 fn append_audit_log(line: &str) {
@@ -381,6 +530,14 @@ fn append_audit_log(line: &str) {
         return;
     };
     let path = dir.join("trade.log");
+    if let Ok(meta) = fs::metadata(&path)
+        && meta.len() >= MAX_AUDIT_LOG_BYTES
+    {
+        let rotated = dir.join("trade.log.old");
+        if let Err(err) = fs::rename(&path, &rotated) {
+            warn!("failed to rotate trade.log: {err}");
+        }
+    }
     match OpenOptions::new().create(true).append(true).open(&path) {
         Ok(mut file) => {
             if let Err(err) = file.write_all(line.as_bytes()) {
@@ -391,18 +548,16 @@ fn append_audit_log(line: &str) {
     }
 }
 
-fn purge_expired_requests(st: &mut TradeState, now: u64) {
+fn purge_expired_requests(st: &mut TradeState, now: u64, cooldown_secs: u64) {
     st.incoming.retain(|_, list| {
         list.retain(|r| r.expires_at > now);
         !list.is_empty()
     });
+    st.last_request_sent
+        .retain(|_, &mut last| now.saturating_sub(last) < cooldown_secs);
 }
 
-fn validate_pair_conditions(
-    a: &Player,
-    b: &Player,
-    cfg: &TradeConfig,
-) -> Option<&'static str> {
+fn validate_pair_conditions(a: &Player, b: &Player, cfg: &TradeConfig) -> Option<&'static str> {
     if a.get_health() <= 0.0 || b.get_health() <= 0.0 {
         return Some(tr(
             cfg.lang,
@@ -445,16 +600,33 @@ fn validate_pair_conditions(
     None
 }
 
+fn is_render_current(session_id: u64, render_gen: u64) -> bool {
+    STATE
+        .lock()
+        .ok()
+        .and_then(|st| {
+            st.sessions
+                .get(&session_id)
+                .map(|s| s.render_gen == render_gen)
+        })
+        .unwrap_or(false)
+}
+
 async fn render_session(server_ref: &Server, session_id: u64) {
-    let cfg = current_config();
+    let Some(cfg) = current_config() else {
+        return;
+    };
     let snap = {
-        let Ok(st) = STATE.lock() else { return };
-        let Some(s) = st.sessions.get(&session_id) else {
+        let Ok(mut st) = STATE.lock() else { return };
+        let Some(s) = st.sessions.get_mut(&session_id) else {
             return;
         };
-        let trees_a: Vec<NbtTree> = s.a.offers.iter().map(|o| o.nbt_tree.clone()).collect();
-        let trees_b: Vec<NbtTree> = s.b.offers.iter().map(|o| o.nbt_tree.clone()).collect();
+        s.render_gen = s.render_gen.wrapping_add(1);
+        let render_gen = s.render_gen;
+        let trees_a: Vec<Arc<NbtTree>> = s.a.offers.iter().map(|o| Arc::clone(&o.nbt_tree)).collect();
+        let trees_b: Vec<Arc<NbtTree>> = s.b.offers.iter().map(|o| Arc::clone(&o.nbt_tree)).collect();
         (
+            render_gen,
             s.phase,
             s.a.uuid,
             s.a.name.clone(),
@@ -468,10 +640,24 @@ async fn render_session(server_ref: &Server, session_id: u64) {
             trees_b,
         )
     };
-    let (phase, id_a, name_a, ready_a, inv_a, id_b, name_b, ready_b, inv_b, trees_a, trees_b) = snap;
+    let (
+        render_gen,
+        phase,
+        id_a,
+        name_a,
+        ready_a,
+        inv_a,
+        id_b,
+        name_b,
+        ready_b,
+        inv_b,
+        trees_a,
+        trees_b,
+    ) = snap;
 
-    let prev_a: Vec<ItemStack> = trees_a.iter().filter_map(ItemStack::from_nbt).collect();
-    let prev_b: Vec<ItemStack> = trees_b.iter().filter_map(ItemStack::from_nbt).collect();
+    // Preserve slot indices if any preview ever fails to deserialize.
+    let prev_a: Vec<Option<ItemStack>> = trees_a.iter().map(|t| ItemStack::from_nbt(t)).collect();
+    let prev_b: Vec<Option<ItemStack>> = trees_b.iter().map(|t| ItemStack::from_nbt(t)).collect();
 
     if let (Some(inv), Some(player)) = (inv_a, server_ref.get_player_by_uuid(id_a)) {
         let view = TradeView {
@@ -484,7 +670,11 @@ async fn render_session(server_ref: &Server, session_id: u64) {
             self_previews: &prev_a,
             partner_previews: &prev_b,
         };
-        inv.set_all_items(build_trade_slots(&view).await).await;
+        let slots = build_trade_slots(&view).await;
+        if !is_render_current(session_id, render_gen) {
+            return;
+        }
+        inv.set_all_items(slots).await;
         player.get_inventory().sync();
     }
     if let (Some(inv), Some(player)) = (inv_b, server_ref.get_player_by_uuid(id_b)) {
@@ -498,7 +688,46 @@ async fn render_session(server_ref: &Server, session_id: u64) {
             self_previews: &prev_b,
             partner_previews: &prev_a,
         };
-        inv.set_all_items(build_trade_slots(&view).await).await;
+        let slots = build_trade_slots(&view).await;
+        if !is_render_current(session_id, render_gen) {
+            return;
+        }
+        inv.set_all_items(slots).await;
+        player.get_inventory().sync();
+    }
+}
+
+async fn render_session_timer(server_ref: &Server, session_id: u64) {
+    let Some(cfg) = current_config() else {
+        return;
+    };
+    let snap = {
+        let Ok(st) = STATE.lock() else { return };
+        let Some(s) = st.sessions.get(&session_id) else {
+            return;
+        };
+        (
+            s.render_gen,
+            s.phase,
+            s.a.uuid,
+            s.a.gui_inv.clone(),
+            s.b.uuid,
+            s.b.gui_inv.clone(),
+        )
+    };
+    let (render_gen, phase, id_a, inv_a, id_b, inv_b) = snap;
+    if let (Some(inv), Some(player)) = (inv_a, server_ref.get_player_by_uuid(id_a)) {
+        if !is_render_current(session_id, render_gen) {
+            return;
+        }
+        update_trade_timer(&inv, cfg.lang, phase).await;
+        player.get_inventory().sync();
+    }
+    if let (Some(inv), Some(player)) = (inv_b, server_ref.get_player_by_uuid(id_b)) {
+        if !is_render_current(session_id, render_gen) {
+            return;
+        }
+        update_trade_timer(&inv, cfg.lang, phase).await;
         player.get_inventory().sync();
     }
 }
@@ -517,9 +746,12 @@ async fn cancel_session(
         if matches!(s.phase, SessionPhase::Committing) {
             return;
         }
-        let s = st.sessions.remove(&session_id).expect("checked above");
+        let Some(s) = st.sessions.remove(&session_id) else {
+            return;
+        };
         st.player_session.remove(&s.a.key);
         st.player_session.remove(&s.b.key);
+        sync_active_count(&st);
         (s.a.uuid, s.a.key, s.b.uuid, s.b.key)
     };
     let (id_a, key_a, id_b, key_b) = removed;
@@ -562,7 +794,16 @@ fn schedule_countdown_tick(session_id: u64, epoch: u64) {
         };
         match action {
             1 => {
-                let cfg = current_config();
+                let Some(cfg) = current_config() else {
+                    cancel_session(
+                        &server_ref,
+                        session_id,
+                        "Trade cancelled: configuration state unavailable.",
+                        None,
+                    )
+                    .await;
+                    return;
+                };
                 let pair = STATE
                     .lock()
                     .ok()
@@ -592,7 +833,7 @@ fn schedule_countdown_tick(session_id: u64, epoch: u64) {
                     play_sound(&pa, Sound::UiButtonClick, 0.45, 1.25);
                     play_sound(&pb, Sound::UiButtonClick, 0.45, 1.25);
                 }
-                render_session(&server_ref, session_id).await;
+                render_session_timer(&server_ref, session_id).await;
                 schedule_countdown_tick(session_id, epoch);
             }
             2 => {
@@ -608,6 +849,7 @@ fn force_remove_session(session_id: u64) -> Option<(Uuid, Uuid)> {
     let s = st.sessions.remove(&session_id)?;
     st.player_session.remove(&s.a.key);
     st.player_session.remove(&s.b.key);
+    sync_active_count(&st);
     Some((s.a.uuid, s.b.uuid))
 }
 
@@ -650,25 +892,64 @@ async fn revert_to_negotiating(server_ref: &Server, session_id: u64, msg: &str) 
 }
 
 async fn rollback_cleared(
-    inv_a: &Inventory,
-    cleared_a: Vec<(u32, ItemStack)>,
-    inv_b: &Inventory,
-    cleared_b: Vec<(u32, ItemStack)>,
-    player_a: &Player,
-    player_b: &Player,
+    server_ref: &Server,
+    id_a: Uuid,
+    name_a: &str,
+    cleared_a: Vec<(u32, ItemStack, String)>,
+    id_b: Uuid,
+    name_b: &str,
+    cleared_b: Vec<(u32, ItemStack, String)>,
+    audit_enabled: bool,
 ) {
-    for (slot, item) in cleared_a {
-        inv_a.set_item(slot, Some(item)).await;
+    for (uid, name, items) in [(id_a, name_a, cleared_a), (id_b, name_b, cleared_b)] {
+        if items.is_empty() {
+            continue;
+        }
+        let Some(player) = server_ref.get_player_by_uuid(uid) else {
+            let lost: Vec<String> = items.into_iter().map(|(_, _, s)| s).collect();
+            let note = format!(
+                "{}\tROLLBACK_OFFLINE\t{name}({}) [{}]\n",
+                now_unix_secs(),
+                uuid_hex(uid),
+                lost.join(", ")
+            );
+            error!("NXTrade rollback failed: {name} disconnected with cleared items: {}", lost.join(", "));
+            if audit_enabled {
+                append_audit_log(&note);
+            }
+            continue;
+        };
+        let pinv = player.get_inventory();
+        let inv = pinv.as_inventory();
+        for (slot, item, label) in items {
+            if inv.get_item(slot).is_some() {
+                error!("NXTrade rollback warning: slot {slot} occupied for {name} while restoring {label}");
+                if audit_enabled {
+                    append_audit_log(&format!(
+                        "{}\tROLLBACK_OCCUPIED\t{name}({}) slot={slot} item={label}\n",
+                        now_unix_secs(),
+                        uuid_hex(uid),
+                    ));
+                }
+                continue;
+            }
+            inv.set_item(slot, Some(item)).await;
+            if inv.get_item(slot).is_none() {
+                error!("NXTrade rollback warning: slot {slot} failed restoring {label} for {name}");
+                if audit_enabled {
+                    append_audit_log(&format!(
+                        "{}\tROLLBACK_FAILED\t{name}({}) slot={slot} item={label}\n",
+                        now_unix_secs(),
+                        uuid_hex(uid),
+                    ));
+                }
+            }
+        }
+        pinv.sync();
     }
-    for (slot, item) in cleared_b {
-        inv_b.set_item(slot, Some(item)).await;
-    }
-    player_a.get_inventory().sync();
-    player_b.get_inventory().sync();
 }
 
 async fn commit_session(server_ref: &Server, session_id: u64) {
-    let cfg = current_config();
     let payload = {
         let Ok(st) = STATE.lock() else { return };
         let Some(s) = st.sessions.get(&session_id) else {
@@ -679,7 +960,7 @@ async fn commit_session(server_ref: &Server, session_id: u64) {
         }
         let copy_offers = |list: &[OfferedItem]| {
             list.iter()
-                .map(|o| (o.storage_slot, o.item_key.clone(), o.count, o.nbt_fp.clone()))
+                .map(|o| (o.storage_slot, o.item_key.clone(), o.count, o.nbt_fp))
                 .collect::<Vec<_>>()
         };
         (
@@ -692,6 +973,18 @@ async fn commit_session(server_ref: &Server, session_id: u64) {
         )
     };
     let (id_a, name_a, offers_a, id_b, name_b, offers_b) = payload;
+
+    let Some(cfg) = current_config() else {
+        abort_commit(
+            server_ref,
+            session_id,
+            id_a,
+            id_b,
+            "Trade aborted: configuration state unavailable.",
+        )
+        .await;
+        return;
+    };
 
     let (Some(player_a), Some(player_b)) = (
         server_ref.get_player_by_uuid(id_a),
@@ -786,90 +1079,123 @@ async fn commit_session(server_ref: &Server, session_id: u64) {
         return;
     };
 
-    // Re-verify every offered slot live against its canonical NBT fingerprint before clearing anything.
-    let mut verified_a: Vec<(u32, ItemStack, String)> = Vec::with_capacity(offers_a.len());
-    for (slot, item_key, count, nbt_fp) in &offers_a {
-        let Some(Some(live)) = storage_a.get(*slot as usize) else {
-            abort_commit(
-                server_ref,
-                session_id,
-                id_a,
-                id_b,
-                tr(
-                    cfg.lang,
-                    "Trade aborted: an offered item changed or moved.",
-                    "Trade dibatalkan: item tawaran berubah atau berpindah.",
-                ),
-            )
-            .await;
-            return;
-        };
-        let Some(fresh) = verify_item_matches(live, item_key, *count, nbt_fp).await else {
-            abort_commit(
-                server_ref,
-                session_id,
-                id_a,
-                id_b,
-                tr(
-                    cfg.lang,
-                    "Trade aborted: an offered item changed or moved.",
-                    "Trade dibatalkan: item tawaran berubah atau berpindah.",
-                ),
-            )
-            .await;
-            return;
-        };
-        verified_a.push((*slot, fresh, format!("{item_key}x{count}")));
-    }
-
-    let mut verified_b: Vec<(u32, ItemStack, String)> = Vec::with_capacity(offers_b.len());
-    for (slot, item_key, count, nbt_fp) in &offers_b {
-        let Some(Some(live)) = storage_b.get(*slot as usize) else {
-            abort_commit(
-                server_ref,
-                session_id,
-                id_a,
-                id_b,
-                tr(
-                    cfg.lang,
-                    "Trade aborted: an offered item changed or moved.",
-                    "Trade dibatalkan: item tawaran berubah atau berpindah.",
-                ),
-            )
-            .await;
-            return;
-        };
-        let Some(fresh) = verify_item_matches(live, item_key, *count, nbt_fp).await else {
-            abort_commit(
-                server_ref,
-                session_id,
-                id_a,
-                id_b,
-                tr(
-                    cfg.lang,
-                    "Trade aborted: an offered item changed or moved.",
-                    "Trade dibatalkan: item tawaran berubah atau berpindah.",
-                ),
-            )
-            .await;
-            return;
-        };
-        verified_b.push((*slot, fresh, format!("{item_key}x{count}")));
-    }
-
-    // Clear both sides first and confirm each slot is empty before awarding anything.
     let inv_a = pinv_a.as_inventory();
     let inv_b = pinv_b.as_inventory();
-    let mut cleared_a: Vec<(u32, ItemStack)> = Vec::with_capacity(verified_a.len());
-    let mut cleared_b: Vec<(u32, ItemStack)> = Vec::with_capacity(verified_b.len());
-    let mut summary_a = Vec::with_capacity(verified_a.len());
-    let mut summary_b = Vec::with_capacity(verified_b.len());
+    let mut cleared_a: Vec<(u32, ItemStack, String)> = Vec::with_capacity(offers_a.len());
+    let mut cleared_b: Vec<(u32, ItemStack, String)> = Vec::with_capacity(offers_b.len());
+    let mut summary_a = Vec::with_capacity(offers_a.len());
+    let mut summary_b = Vec::with_capacity(offers_b.len());
 
-    for (slot, item, summary) in verified_a {
-        inv_a.set_item(slot, None).await;
-        if inv_a.get_item(slot).is_some() {
+    // Verify-and-clear per slot immediately against live inventory and current blacklist rules.
+    for (slot, item_key, count, nbt_fp) in &offers_a {
+        if server_ref.get_player_by_uuid(id_a).is_none()
+            || server_ref.get_player_by_uuid(id_b).is_none()
+        {
+            rollback_cleared(
+                server_ref,
+                id_a,
+                &name_a,
+                cleared_a,
+                id_b,
+                &name_b,
+                cleared_b,
+                cfg.audit_log_enabled,
+            )
+            .await;
+            abort_commit(
+                server_ref,
+                session_id,
+                id_a,
+                id_b,
+                tr(
+                    cfg.lang,
+                    "Trade cancelled: partner disconnected.",
+                    "Trade dibatalkan: partner keluar.",
+                ),
+            )
+            .await;
+            return;
+        }
+        let Some(live) = inv_a.get_item(*slot) else {
+            rollback_cleared(
+                server_ref,
+                id_a,
+                &name_a,
+                cleared_a,
+                id_b,
+                &name_b,
+                cleared_b,
+                cfg.audit_log_enabled,
+            )
+            .await;
+            abort_commit(
+                server_ref,
+                session_id,
+                id_a,
+                id_b,
+                tr(
+                    cfg.lang,
+                    "Trade aborted: an offered item changed or moved.",
+                    "Trade dibatalkan: item tawaran berubah atau berpindah.",
+                ),
+            )
+            .await;
+            return;
+        };
+        let verified = match verify_item_matches(
+            &live,
+            item_key,
+            *count,
+            nbt_fp,
+            cfg.block_shulker_boxes,
+            &cfg.blacklisted_set,
+        )
+        .await
+        {
+            Ok(item) => item,
+            Err(err) => {
+                rollback_cleared(
+                    server_ref,
+                    id_a,
+                    &name_a,
+                    cleared_a,
+                    id_b,
+                    &name_b,
+                    cleared_b,
+                    cfg.audit_log_enabled,
+                )
+                .await;
+                let msg = if err == "blacklisted" {
+                    tr(
+                        cfg.lang,
+                        "Trade aborted: an offered item is now restricted.",
+                        "Trade dibatalkan: item tawaran kini dilarang.",
+                    )
+                } else {
+                    tr(
+                        cfg.lang,
+                        "Trade aborted: an offered item changed or moved.",
+                        "Trade dibatalkan: item tawaran berubah atau berpindah.",
+                    )
+                };
+                abort_commit(server_ref, session_id, id_a, id_b, msg).await;
+                return;
+            }
+        };
+        inv_a.set_item(*slot, None).await;
+        if inv_a.get_item(*slot).is_some() {
             warn!("NXTrade rollback: failed clearing slot {slot} for {name_a}");
-            rollback_cleared(&inv_a, cleared_a, &inv_b, cleared_b, &player_a, &player_b).await;
+            rollback_cleared(
+                server_ref,
+                id_a,
+                &name_a,
+                cleared_a,
+                id_b,
+                &name_b,
+                cleared_b,
+                cfg.audit_log_enabled,
+            )
+            .await;
             abort_commit(
                 server_ref,
                 session_id,
@@ -884,15 +1210,120 @@ async fn commit_session(server_ref: &Server, session_id: u64) {
             .await;
             return;
         }
-        cleared_a.push((slot, item));
-        summary_a.push(summary);
+        let label = format!("{item_key}x{count}");
+        cleared_a.push((*slot, verified, label.clone()));
+        summary_a.push(label);
     }
 
-    for (slot, item, summary) in verified_b {
-        inv_b.set_item(slot, None).await;
-        if inv_b.get_item(slot).is_some() {
+    for (slot, item_key, count, nbt_fp) in &offers_b {
+        if server_ref.get_player_by_uuid(id_a).is_none()
+            || server_ref.get_player_by_uuid(id_b).is_none()
+        {
+            rollback_cleared(
+                server_ref,
+                id_a,
+                &name_a,
+                cleared_a,
+                id_b,
+                &name_b,
+                cleared_b,
+                cfg.audit_log_enabled,
+            )
+            .await;
+            abort_commit(
+                server_ref,
+                session_id,
+                id_a,
+                id_b,
+                tr(
+                    cfg.lang,
+                    "Trade cancelled: partner disconnected.",
+                    "Trade dibatalkan: partner keluar.",
+                ),
+            )
+            .await;
+            return;
+        }
+        let Some(live) = inv_b.get_item(*slot) else {
+            rollback_cleared(
+                server_ref,
+                id_a,
+                &name_a,
+                cleared_a,
+                id_b,
+                &name_b,
+                cleared_b,
+                cfg.audit_log_enabled,
+            )
+            .await;
+            abort_commit(
+                server_ref,
+                session_id,
+                id_a,
+                id_b,
+                tr(
+                    cfg.lang,
+                    "Trade aborted: an offered item changed or moved.",
+                    "Trade dibatalkan: item tawaran berubah atau berpindah.",
+                ),
+            )
+            .await;
+            return;
+        };
+        let verified = match verify_item_matches(
+            &live,
+            item_key,
+            *count,
+            nbt_fp,
+            cfg.block_shulker_boxes,
+            &cfg.blacklisted_set,
+        )
+        .await
+        {
+            Ok(item) => item,
+            Err(err) => {
+                rollback_cleared(
+                    server_ref,
+                    id_a,
+                    &name_a,
+                    cleared_a,
+                    id_b,
+                    &name_b,
+                    cleared_b,
+                    cfg.audit_log_enabled,
+                )
+                .await;
+                let msg = if err == "blacklisted" {
+                    tr(
+                        cfg.lang,
+                        "Trade aborted: an offered item is now restricted.",
+                        "Trade dibatalkan: item tawaran kini dilarang.",
+                    )
+                } else {
+                    tr(
+                        cfg.lang,
+                        "Trade aborted: an offered item changed or moved.",
+                        "Trade dibatalkan: item tawaran berubah atau berpindah.",
+                    )
+                };
+                abort_commit(server_ref, session_id, id_a, id_b, msg).await;
+                return;
+            }
+        };
+        inv_b.set_item(*slot, None).await;
+        if inv_b.get_item(*slot).is_some() {
             warn!("NXTrade rollback: failed clearing slot {slot} for {name_b}");
-            rollback_cleared(&inv_a, cleared_a, &inv_b, cleared_b, &player_a, &player_b).await;
+            rollback_cleared(
+                server_ref,
+                id_a,
+                &name_a,
+                cleared_a,
+                id_b,
+                &name_b,
+                cleared_b,
+                cfg.audit_log_enabled,
+            )
+            .await;
             abort_commit(
                 server_ref,
                 session_id,
@@ -907,18 +1338,106 @@ async fn commit_session(server_ref: &Server, session_id: u64) {
             .await;
             return;
         }
-        cleared_b.push((slot, item));
-        summary_b.push(summary);
+        let label = format!("{item_key}x{count}");
+        cleared_b.push((*slot, verified, label.clone()));
+        summary_b.push(label);
     }
 
-    for (dest_slot, (_, item)) in dest_a.into_iter().zip(cleared_b.into_iter()) {
-        inv_a.set_item(dest_slot, Some(item)).await;
+    // Re-check both players online and every destination slot still empty before awarding.
+    let (Some(final_a), Some(final_b)) = (
+        server_ref.get_player_by_uuid(id_a),
+        server_ref.get_player_by_uuid(id_b),
+    ) else {
+        rollback_cleared(
+            server_ref,
+            id_a,
+            &name_a,
+            cleared_a,
+            id_b,
+            &name_b,
+            cleared_b,
+            cfg.audit_log_enabled,
+        )
+        .await;
+        abort_commit(
+            server_ref,
+            session_id,
+            id_a,
+            id_b,
+            tr(
+                cfg.lang,
+                "Trade cancelled: partner disconnected.",
+                "Trade dibatalkan: partner keluar.",
+            ),
+        )
+        .await;
+        return;
+    };
+
+    let final_pinv_a = final_a.get_inventory();
+    let final_pinv_b = final_b.get_inventory();
+    let final_inv_a = final_pinv_a.as_inventory();
+    let final_inv_b = final_pinv_b.as_inventory();
+
+    let dests_clear = dest_a.iter().all(|&s| final_inv_a.get_item(s).is_none())
+        && dest_b.iter().all(|&s| final_inv_b.get_item(s).is_none());
+    if !dests_clear {
+        rollback_cleared(
+            server_ref,
+            id_a,
+            &name_a,
+            cleared_a,
+            id_b,
+            &name_b,
+            cleared_b,
+            cfg.audit_log_enabled,
+        )
+        .await;
+        abort_commit(
+            server_ref,
+            session_id,
+            id_a,
+            id_b,
+            tr(
+                cfg.lang,
+                "Trade rolled back safely: destination slot became occupied.",
+                "Trade dibatalkan dengan aman: slot tujuan sudah terisi.",
+            ),
+        )
+        .await;
+        return;
     }
-    for (dest_slot, (_, item)) in dest_b.into_iter().zip(cleared_a.into_iter()) {
-        inv_b.set_item(dest_slot, Some(item)).await;
+
+    for (dest_slot, (_, item, label)) in dest_a.into_iter().zip(cleared_b.into_iter()) {
+        if final_inv_a.get_item(dest_slot).is_some() {
+            error!("NXTrade commit error: dest slot {dest_slot} occupied for {name_a}, item={label}");
+            if cfg.audit_log_enabled {
+                append_audit_log(&format!(
+                    "{}\tDELIVERY_OCCUPIED\t{name_a}({}) slot={dest_slot} item={label}\n",
+                    now_unix_secs(),
+                    uuid_hex(id_a),
+                ));
+            }
+            continue;
+        }
+        final_inv_a.set_item(dest_slot, Some(item)).await;
     }
-    pinv_a.sync();
-    pinv_b.sync();
+    for (dest_slot, (_, item, label)) in dest_b.into_iter().zip(cleared_a.into_iter()) {
+        if final_inv_b.get_item(dest_slot).is_some() {
+            error!("NXTrade commit error: dest slot {dest_slot} occupied for {name_b}, item={label}");
+            if cfg.audit_log_enabled {
+                append_audit_log(&format!(
+                    "{}\tDELIVERY_OCCUPIED\t{name_b}({}) slot={dest_slot} item={label}\n",
+                    now_unix_secs(),
+                    uuid_hex(id_b),
+                ));
+            }
+            continue;
+        }
+        final_inv_b.set_item(dest_slot, Some(item)).await;
+    }
+    final_pinv_a.sync();
+    final_pinv_b.sync();
 
     // Remove session before closing GUIs so InventoryCloseEvent does not report cancellation.
     force_remove_session(session_id);
@@ -939,7 +1458,7 @@ async fn commit_session(server_ref: &Server, session_id: u64) {
         Lang::En => "Trade completed.",
         Lang::Id => "Trade selesai.",
     };
-    for (player, received) in [(&player_a, &summary_b), (&player_b, &summary_a)] {
+    for (player, received) in [(&final_a, &summary_b), (&final_b, &summary_a)] {
         play_sound(player, Sound::BlockAmethystBlockChime, 0.85, 1.2);
         let detail = if received.is_empty() {
             tr(cfg.lang, "nothing", "tidak ada").to_string()
@@ -961,7 +1480,9 @@ async fn commit_session(server_ref: &Server, session_id: u64) {
 }
 
 async fn start_trade_session(server_ref: &Server, player_a: Player, player_b: Player) {
-    let cfg = current_config();
+    let Some(cfg) = current_config() else {
+        return;
+    };
     if let Some(reason) = validate_pair_conditions(&player_a, &player_b, &cfg) {
         player_a.send_system_message(rgb_text(reason, COLOR_WARN), false);
         player_b.send_system_message(rgb_text(reason, COLOR_WARN), false);
@@ -973,6 +1494,8 @@ async fn start_trade_session(server_ref: &Server, player_a: Player, player_b: Pl
         return;
     }
     let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+    let gui_gen_a = NEXT_GUI_GEN.fetch_add(1, Ordering::Relaxed);
+    let gui_gen_b = NEXT_GUI_GEN.fetch_add(1, Ordering::Relaxed);
     let name_a = player_a.get_name();
     let name_b = player_b.get_name();
 
@@ -997,6 +1520,7 @@ async fn start_trade_session(server_ref: &Server, player_a: Player, player_b: Pl
             TradeSession {
                 phase: SessionPhase::Negotiating,
                 countdown_gen: 0,
+                render_gen: 0,
                 a: TradeSide {
                     uuid: player_a.get_id(),
                     key: key_a,
@@ -1004,6 +1528,8 @@ async fn start_trade_session(server_ref: &Server, player_a: Player, player_b: Pl
                     offers: Vec::new(),
                     ready: false,
                     gui_inv: None,
+                    gui_gen: gui_gen_a,
+                    opening: true,
                 },
                 b: TradeSide {
                     uuid: player_b.get_id(),
@@ -1012,12 +1538,19 @@ async fn start_trade_session(server_ref: &Server, player_a: Player, player_b: Pl
                     offers: Vec::new(),
                     ready: false,
                     gui_inv: None,
+                    gui_gen: gui_gen_b,
+                    opening: true,
                 },
             },
         );
         st.player_session.insert(key_a, session_id);
         st.player_session.insert(key_b, session_id);
+        sync_active_count(&st);
     }
+
+    // Close any prior container cleanly before opening the trade GUI.
+    player_a.close_inventory().await;
+    player_b.close_inventory().await;
 
     let view_a = TradeView {
         lang: cfg.lang,
@@ -1068,6 +1601,19 @@ async fn start_trade_session(server_ref: &Server, player_a: Player, player_b: Pl
     pb.open_gui(gui_b).await;
     play_sound(&pa, Sound::UiButtonClick, 0.55, 1.1);
     play_sound(&pb, Sound::UiButtonClick, 0.55, 1.1);
+
+    scheduler::schedule_delayed_task(GUI_OPEN_GUARD_TICKS, move |_server| async move {
+        if let Ok(mut st) = STATE.lock()
+            && let Some(s) = st.sessions.get_mut(&session_id)
+        {
+            if s.a.gui_gen == gui_gen_a {
+                s.a.opening = false;
+            }
+            if s.b.gui_gen == gui_gen_b {
+                s.b.opening = false;
+            }
+        }
+    });
 }
 
 fn find_online_player_by_name(server_ref: &Server, target_name: &str) -> Option<Player> {
@@ -1086,7 +1632,12 @@ impl CommandHandler for TradeSendCmd {
         server_ref: Server,
         args: ConsumedArgs,
     ) -> std::result::Result<i32, CommandError> {
-        let cfg = current_config();
+        let Some(cfg) = current_config() else {
+            return Err(CommandError::CommandFailed(rgb_text(
+                "NXTrade configuration state is unavailable.",
+                COLOR_WARN,
+            )));
+        };
         let Some(player) = sender.as_player() else {
             return Err(CommandError::CommandFailed(rgb_text(
                 tr(cfg.lang, "Players only.", "Hanya untuk pemain."),
@@ -1107,7 +1658,11 @@ impl CommandHandler for TradeSendCmd {
         };
         if uuid_key(target.get_id()) == uuid_key(player.get_id()) {
             return Err(CommandError::CommandFailed(rgb_text(
-                tr(cfg.lang, "You cannot trade with yourself.", "Tidak bisa trade dengan diri sendiri."),
+                tr(
+                    cfg.lang,
+                    "You cannot trade with yourself.",
+                    "Tidak bisa trade dengan diri sendiri.",
+                ),
                 COLOR_WARN,
             )));
         }
@@ -1123,7 +1678,7 @@ impl CommandHandler for TradeSendCmd {
             let Ok(mut st) = STATE.lock() else {
                 return Ok(0);
             };
-            purge_expired_requests(&mut st, now);
+            purge_expired_requests(&mut st, now, cfg.request_cooldown_secs);
             if st.player_session.contains_key(&from_key) || st.player_session.contains_key(&to_key)
             {
                 return Err(CommandError::CommandFailed(rgb_text(
@@ -1142,7 +1697,11 @@ impl CommandHandler for TradeSendCmd {
                 return Err(CommandError::CommandFailed(rgb_text(
                     &format!(
                         "{} {wait}s.",
-                        tr(cfg.lang, "Wait before sending another request:", "Tunggu sebelum mengirim permintaan lagi:")
+                        tr(
+                            cfg.lang,
+                            "Wait before sending another request:",
+                            "Tunggu sebelum mengirim permintaan lagi:"
+                        )
                     ),
                     COLOR_WARN,
                 )));
@@ -1154,7 +1713,7 @@ impl CommandHandler for TradeSendCmd {
                 from_key,
                 from_name: player.get_name(),
                 to_name: target.get_name(),
-                expires_at: now + cfg.request_timeout_secs,
+                expires_at: now.saturating_add(cfg.request_timeout_secs),
             });
             st.last_request_sent.insert(from_key, now);
         }
@@ -1165,8 +1724,12 @@ impl CommandHandler for TradeSendCmd {
         player.send_system_message(
             rgb_text(
                 &match cfg.lang {
-                    Lang::En => format!("Trade request sent to {to_name} (expires in {timeout}s)."),
-                    Lang::Id => format!("Permintaan trade dikirim ke {to_name} (kadaluarsa {timeout}d)."),
+                    Lang::En => {
+                        format!("Trade request sent to {to_name} (expires in {timeout}s).")
+                    }
+                    Lang::Id => {
+                        format!("Permintaan trade dikirim ke {to_name} (kadaluarsa {timeout}d).")
+                    }
                 },
                 COLOR_ACCENT,
             ),
@@ -1202,7 +1765,12 @@ impl CommandHandler for TradeAcceptCmd {
         server_ref: Server,
         args: ConsumedArgs,
     ) -> std::result::Result<i32, CommandError> {
-        let cfg = current_config();
+        let Some(cfg) = current_config() else {
+            return Err(CommandError::CommandFailed(rgb_text(
+                "NXTrade configuration state is unavailable.",
+                COLOR_WARN,
+            )));
+        };
         let Some(player) = sender.as_player() else {
             return Err(CommandError::CommandFailed(rgb_text(
                 tr(cfg.lang, "Players only.", "Hanya untuk pemain."),
@@ -1222,19 +1790,45 @@ impl CommandHandler for TradeAcceptCmd {
             let Ok(mut st) = STATE.lock() else {
                 return Ok(0);
             };
-            purge_expired_requests(&mut st, now_unix_secs());
+            purge_expired_requests(&mut st, now_unix_secs(), cfg.request_cooldown_secs);
             if st.player_session.contains_key(&to_key) {
                 return Err(CommandError::CommandFailed(rgb_text(
-                    tr(cfg.lang, "You are already in a trade.", "Kamu sedang berada dalam trade."),
+                    tr(
+                        cfg.lang,
+                        "You are already in a trade.",
+                        "Kamu sedang berada dalam trade.",
+                    ),
                     COLOR_WARN,
                 )));
             }
             let Some(list) = st.incoming.get(&to_key) else {
                 return Err(CommandError::CommandFailed(rgb_text(
-                    tr(cfg.lang, "No pending trade request.", "Tidak ada permintaan trade."),
+                    tr(
+                        cfg.lang,
+                        "No pending trade request.",
+                        "Tidak ada permintaan trade.",
+                    ),
                     COLOR_WARN,
                 )));
             };
+            if wanted.is_none() && list.len() > 1 {
+                let names = list
+                    .iter()
+                    .map(|r| r.from_name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(CommandError::CommandFailed(rgb_text(
+                    &match cfg.lang {
+                        Lang::En => {
+                            format!("Multiple requests pending ({names}). Use /trade accept <player>.")
+                        }
+                        Lang::Id => {
+                            format!("Ada beberapa permintaan ({names}). Gunakan /trade accept <player>.")
+                        }
+                    },
+                    COLOR_WARN,
+                )));
+            }
             let idx = if let Some(ref w) = wanted {
                 list.iter().position(|r| r.from_name.eq_ignore_ascii_case(w))
             } else {
@@ -1242,7 +1836,11 @@ impl CommandHandler for TradeAcceptCmd {
             };
             let Some(idx) = idx else {
                 return Err(CommandError::CommandFailed(rgb_text(
-                    tr(cfg.lang, "No matching trade request.", "Permintaan trade tidak ditemukan."),
+                    tr(
+                        cfg.lang,
+                        "No matching trade request.",
+                        "Permintaan trade tidak ditemukan.",
+                    ),
                     COLOR_WARN,
                 )));
             };
@@ -1258,7 +1856,11 @@ impl CommandHandler for TradeAcceptCmd {
                 }
             }
             return Err(CommandError::CommandFailed(rgb_text(
-                tr(cfg.lang, "That player is no longer online.", "Pemain tersebut sudah keluar."),
+                tr(
+                    cfg.lang,
+                    "That player is no longer online.",
+                    "Pemain tersebut sudah keluar.",
+                ),
                 COLOR_WARN,
             )));
         };
@@ -1269,8 +1871,9 @@ impl CommandHandler for TradeAcceptCmd {
             let Ok(mut st) = STATE.lock() else {
                 return Ok(0);
             };
-            purge_expired_requests(&mut st, now_unix_secs());
-            if st.player_session.contains_key(&to_key) || st.player_session.contains_key(&from_key) {
+            purge_expired_requests(&mut st, now_unix_secs(), cfg.request_cooldown_secs);
+            if st.player_session.contains_key(&to_key) || st.player_session.contains_key(&from_key)
+            {
                 return Err(CommandError::CommandFailed(rgb_text(
                     tr(
                         cfg.lang,
@@ -1282,13 +1885,21 @@ impl CommandHandler for TradeAcceptCmd {
             }
             let Some(list) = st.incoming.get_mut(&to_key) else {
                 return Err(CommandError::CommandFailed(rgb_text(
-                    tr(cfg.lang, "No pending trade request.", "Tidak ada permintaan trade."),
+                    tr(
+                        cfg.lang,
+                        "No pending trade request.",
+                        "Tidak ada permintaan trade.",
+                    ),
                     COLOR_WARN,
                 )));
             };
             let Some(idx) = list.iter().position(|r| r.from_key == from_key) else {
                 return Err(CommandError::CommandFailed(rgb_text(
-                    tr(cfg.lang, "No matching trade request.", "Permintaan trade tidak ditemukan."),
+                    tr(
+                        cfg.lang,
+                        "No matching trade request.",
+                        "Permintaan trade tidak ditemukan.",
+                    ),
                     COLOR_WARN,
                 )));
             };
@@ -1313,7 +1924,12 @@ impl CommandHandler for TradeDenyCmd {
         server_ref: Server,
         args: ConsumedArgs,
     ) -> std::result::Result<i32, CommandError> {
-        let cfg = current_config();
+        let Some(cfg) = current_config() else {
+            return Err(CommandError::CommandFailed(rgb_text(
+                "NXTrade configuration state is unavailable.",
+                COLOR_WARN,
+            )));
+        };
         let Some(player) = sender.as_player() else {
             return Err(CommandError::CommandFailed(rgb_text(
                 tr(cfg.lang, "Players only.", "Hanya untuk pemain."),
@@ -1333,10 +1949,14 @@ impl CommandHandler for TradeDenyCmd {
             let Ok(mut st) = STATE.lock() else {
                 return Ok(0);
             };
-            purge_expired_requests(&mut st, now_unix_secs());
+            purge_expired_requests(&mut st, now_unix_secs(), cfg.request_cooldown_secs);
             let Some(list) = st.incoming.get_mut(&to_key) else {
                 return Err(CommandError::CommandFailed(rgb_text(
-                    tr(cfg.lang, "No pending trade request.", "Tidak ada permintaan trade."),
+                    tr(
+                        cfg.lang,
+                        "No pending trade request.",
+                        "Tidak ada permintaan trade.",
+                    ),
                     COLOR_WARN,
                 )));
             };
@@ -1347,7 +1967,11 @@ impl CommandHandler for TradeDenyCmd {
             };
             let Some(idx) = idx else {
                 return Err(CommandError::CommandFailed(rgb_text(
-                    tr(cfg.lang, "No matching trade request.", "Permintaan trade tidak ditemukan."),
+                    tr(
+                        cfg.lang,
+                        "No matching trade request.",
+                        "Permintaan trade tidak ditemukan.",
+                    ),
                     COLOR_WARN,
                 )));
             };
@@ -1392,10 +2016,10 @@ impl CommandHandler for TradeCancelCmd {
         server_ref: Server,
         _args: ConsumedArgs,
     ) -> std::result::Result<i32, CommandError> {
-        let cfg = current_config();
+        let lang = current_config().map(|c| c.lang).unwrap_or(Lang::En);
         let Some(player) = sender.as_player() else {
             return Err(CommandError::CommandFailed(rgb_text(
-                tr(cfg.lang, "Players only.", "Hanya untuk pemain."),
+                tr(lang, "Players only.", "Hanya untuk pemain."),
                 COLOR_WARN,
             )));
         };
@@ -1408,7 +2032,7 @@ impl CommandHandler for TradeCancelCmd {
             cancel_session(
                 &server_ref,
                 sid,
-                &match cfg.lang {
+                &match lang {
                     Lang::En => format!("Trade cancelled by {}.", player.get_name()),
                     Lang::Id => format!("Trade dibatalkan oleh {}.", player.get_name()),
                 },
@@ -1427,9 +2051,17 @@ impl CommandHandler for TradeCancelCmd {
             st.incoming.retain(|_, list| !list.is_empty());
         }
         let msg = if removed > 0 {
-            tr(cfg.lang, "Pending trade request cancelled.", "Permintaan trade dibatalkan.")
+            tr(
+                lang,
+                "Pending trade request cancelled.",
+                "Permintaan trade dibatalkan.",
+            )
         } else {
-            tr(cfg.lang, "No active trade or outgoing request.", "Tidak ada trade atau permintaan aktif.")
+            tr(
+                lang,
+                "No active trade or outgoing request.",
+                "Tidak ada trade atau permintaan aktif.",
+            )
         };
         player.send_system_message(rgb_text(msg, COLOR_MUTED), false);
         Ok(1)
@@ -1445,17 +2077,17 @@ impl CommandHandler for TradeVersionCmd {
         _server: Server,
         _args: ConsumedArgs,
     ) -> std::result::Result<i32, CommandError> {
-        let cfg = current_config();
+        let lang = current_config().map(|c| c.lang).unwrap_or(Lang::En);
         sender.send_message(
-            TextComponent::text(&format!("NXTrade v{PLUGIN_VERSION} (build {PLUGIN_BUILD})"))
-                .color_rgb(COLOR_ACCENT)
-                .bold(true)
-                .italic(false)
-                .add_child(rgb_text(&format!(" by {PLUGIN_AUTHOR}"), COLOR_CREAM)),
+            styled_text(
+                &format!("NXTrade v{PLUGIN_VERSION}"),
+                COLOR_ACCENT,
+            )
+            .add_child(rgb_text(&format!(" by {PLUGIN_AUTHOR}"), COLOR_CREAM)),
         );
         sender.send_message(rgb_text(
             tr(
-                cfg.lang,
+                lang,
                 "Requires NXCore. Anti-dupe trading with read-only GUI and NBT checks.",
                 "Membutuhkan NXCore. Trade anti-dupe dengan GUI terkunci dan cek NBT.",
             ),
@@ -1474,14 +2106,14 @@ impl CommandHandler for TradeHelpCmd {
         _server: Server,
         _args: ConsumedArgs,
     ) -> std::result::Result<i32, CommandError> {
-        let cfg = current_config();
+        let lang = current_config().map(|c| c.lang).unwrap_or(Lang::En);
         sender.send_message(
-            TextComponent::text(&format!("NXTrade v{PLUGIN_VERSION} (build {PLUGIN_BUILD})"))
+            TextComponent::text(&format!("NXTrade v{PLUGIN_VERSION}"))
                 .color_rgb(COLOR_ACCENT)
                 .bold(true)
                 .italic(false),
         );
-        let lines = match cfg.lang {
+        let lines = match lang {
             Lang::En => [
                 "/nxtrade help : show command help",
                 "/nxtrade <player> : send a trade request",
@@ -1505,7 +2137,7 @@ impl CommandHandler for TradeHelpCmd {
             sender.send_message(rgb_text(line, COLOR_CREAM));
         }
         if sender.is_console() || sender.has_permission(PERM_ADMIN.to_string()).await {
-            sender.send_message(rgb_text("/nxtrade admin reload", COLOR_MUTED));
+            sender.send_message(rgb_text("/nxtrade reload", COLOR_MUTED));
         }
         Ok(1)
     }
@@ -1523,20 +2155,33 @@ impl CommandHandler for TradeAdminReloadCmd {
         if !sender.is_console() && !sender.has_permission(PERM_ADMIN.to_string()).await {
             return Err(CommandError::PermissionDenied);
         }
-        let lang = current_config().lang;
+        let lang = current_config().map(|c| c.lang).unwrap_or(Lang::En);
         let Some(dir) = current_data_dir() else {
             return Err(CommandError::CommandFailed(rgb_text(
-                tr(lang, "Plugin data folder is not available.", "Folder data plugin belum tersedia."),
+                tr(
+                    lang,
+                    "Plugin data folder is not available.",
+                    "Folder data plugin belum tersedia.",
+                ),
                 COLOR_WARN,
             )));
         };
         match load_or_create_config(&dir) {
             Ok(cfg) => {
-                if let Ok(mut slot) = CONFIG.lock() {
-                    *slot = cfg.clone();
-                }
+                let new_lang = cfg.lang;
+                let Ok(mut slot) = CONFIG.lock() else {
+                    return Err(CommandError::CommandFailed(rgb_text(
+                        "NXTrade configuration lock is poisoned.",
+                        COLOR_WARN,
+                    )));
+                };
+                *slot = Arc::new(cfg);
                 sender.send_message(rgb_text(
-                    tr(cfg.lang, "NXTrade config.toml reloaded.", "config.toml NXTrade dimuat ulang."),
+                    tr(
+                        new_lang,
+                        "NXTrade config.toml reloaded.",
+                        "config.toml NXTrade dimuat ulang.",
+                    ),
                     COLOR_ACCENT,
                 ));
                 Ok(1)
@@ -1582,7 +2227,9 @@ impl EventHandler<InventoryClickEvent> for InventoryClickHandler {
         let Some(player) = server_ref.get_player_by_uuid(player_id) else {
             return;
         };
-        let cfg = current_config();
+        let Some(cfg) = current_config() else {
+            return;
+        };
 
         if (0..54).contains(&raw_slot) {
             let slot = raw_slot as u32;
@@ -1609,12 +2256,8 @@ impl EventHandler<InventoryClickEvent> for InventoryClickHandler {
                     let Some((phase, epoch, own, partner)) = s.split_mut(&key) else {
                         return;
                     };
-                    let res = set_ready_state(
-                        phase,
-                        &mut own.ready,
-                        partner.ready,
-                        cfg.countdown_secs,
-                    );
+                    let res =
+                        set_ready_state(phase, &mut own.ready, partner.ready, cfg.countdown_secs);
                     if matches!(res, ReadyChangeResult::StartCountdown) {
                         *epoch = epoch.wrapping_add(1);
                         start_epoch = Some(*epoch);
@@ -1731,7 +2374,7 @@ impl EventHandler<InventoryClickEvent> for InventoryClickHandler {
         }
 
         let item_key = normalize_item_key(&live_item.get_registry_key().await);
-        if !is_item_allowed(&item_key, cfg.block_shulker_boxes, &cfg.blacklisted_items) {
+        if !is_item_allowed_set(&item_key, cfg.block_shulker_boxes, &cfg.blacklisted_set) {
             play_sound(&player, Sound::EntityVillagerNo, 0.55, 1.0);
             player.send_system_message(
                 rgb_text(
@@ -1756,7 +2399,7 @@ impl EventHandler<InventoryClickEvent> for InventoryClickHandler {
                 if matches!(s.phase, SessionPhase::Committing) {
                     return Some((true, None));
                 }
-                let side = if s.a.key == key { &s.a } else { &s.b };
+                let side = s.side(&key)?;
                 Some((
                     false,
                     side.offers.iter().position(|o| o.storage_slot == storage_slot),
@@ -1796,7 +2439,14 @@ impl EventHandler<InventoryClickEvent> for InventoryClickHandler {
             return;
         }
 
-        let offer = match snapshot_item_for_offer(storage_slot, live_item, &cfg.blacklisted_items).await {
+        let offer = match snapshot_item_for_offer(
+            storage_slot,
+            live_item,
+            cfg.block_shulker_boxes,
+            &cfg.blacklisted_set,
+        )
+        .await
+        {
             Ok(offer) => offer,
             Err("blacklisted") => {
                 play_sound(&player, Sound::EntityVillagerNo, 0.55, 1.0);
@@ -1804,7 +2454,7 @@ impl EventHandler<InventoryClickEvent> for InventoryClickHandler {
                     rgb_text(
                         tr(
                             cfg.lang,
-                            "Container holds a blacklisted item and cannot be traded.",
+                            "Container holds a restricted item and cannot be traded.",
                             "Wadah berisi item terlarang dan tidak dapat ditrade.",
                         ),
                         COLOR_WARN,
@@ -1830,6 +2480,7 @@ impl EventHandler<InventoryClickEvent> for InventoryClickHandler {
             }
         };
 
+        // Re-check offer presence under lock to handle concurrent double-clicks safely.
         let result = {
             let Ok(mut st) = STATE.lock() else { return };
             let Some(s) = st.sessions.get_mut(&session_id) else {
@@ -1846,15 +2497,29 @@ impl EventHandler<InventoryClickEvent> for InventoryClickHandler {
                 &mut partner.ready,
                 storage_slot,
             );
-            if res == OfferToggleResult::Added {
-                own.offers.push(offer);
-                *epoch = epoch.wrapping_add(1);
+            match res {
+                OfferToggleResult::Added => {
+                    own.offers.push(offer);
+                    *epoch = epoch.wrapping_add(1);
+                }
+                OfferToggleResult::Removed => {
+                    if let Some(pos) = own.offers.iter().position(|o| o.storage_slot == storage_slot)
+                    {
+                        own.offers.remove(pos);
+                    }
+                    *epoch = epoch.wrapping_add(1);
+                }
+                OfferToggleResult::Full | OfferToggleResult::Locked => {}
             }
             res
         };
         match result {
             OfferToggleResult::Added => {
                 play_sound(&player, Sound::UiButtonClick, 0.45, 1.15);
+                render_session(&server_ref, session_id).await;
+            }
+            OfferToggleResult::Removed => {
+                play_sound(&player, Sound::UiButtonClick, 0.45, 0.85);
                 render_session(&server_ref, session_id).await;
             }
             OfferToggleResult::Full => {
@@ -1871,7 +2536,7 @@ impl EventHandler<InventoryClickEvent> for InventoryClickHandler {
                     false,
                 );
             }
-            OfferToggleResult::Removed | OfferToggleResult::Locked => {}
+            OfferToggleResult::Locked => {}
         }
     }
 }
@@ -1882,6 +2547,118 @@ impl EventHandler<InventoryDragEvent> for InventoryDragHandler {
     async fn handle(&self, _server: Server, event: EventRef<'_, InventoryDragEvent>) {
         let Ok(mut ev) = event.get() else { return };
         if is_in_trade(&uuid_key(ev.player.get_id())) {
+            ev.cancelled = true;
+            let _ = event.set(ev);
+        }
+    }
+}
+
+struct InventoryInteractHandler;
+
+impl EventHandler<InventoryInteractEvent> for InventoryInteractHandler {
+    async fn handle(&self, _server: Server, event: EventRef<'_, InventoryInteractEvent>) {
+        let Ok(mut ev) = event.get() else { return };
+        if is_in_trade(&uuid_key(ev.player.get_id())) {
+            ev.cancelled = true;
+            let _ = event.set(ev);
+        }
+    }
+}
+
+struct InventoryOpenHandler;
+
+impl EventHandler<InventoryOpenEvent> for InventoryOpenHandler {
+    async fn handle(&self, _server: Server, event: EventRef<'_, InventoryOpenEvent>) {
+        let Ok(mut ev) = event.get() else { return };
+        let key = uuid_key(ev.player.get_id());
+        if !is_in_trade(&key) {
+            return;
+        }
+        // Allow our own trade GUI transition while blocking external container opens.
+        let allowed_self_open = STATE
+            .lock()
+            .ok()
+            .and_then(|st| {
+                let sid = st.player_session.get(&key)?;
+                let side = st.sessions.get(sid)?.side(&key)?;
+                Some(side.opening)
+            })
+            .unwrap_or(false);
+        if !allowed_self_open {
+            ev.cancelled = true;
+            let _ = event.set(ev);
+        }
+    }
+}
+
+struct PlayerInteractHandler;
+
+impl EventHandler<PlayerInteractEvent> for PlayerInteractHandler {
+    async fn handle(&self, _server: Server, event: EventRef<'_, PlayerInteractEvent>) {
+        let Ok(mut ev) = event.get() else { return };
+        if is_in_trade(&uuid_key(ev.player.get_id())) {
+            ev.cancelled = true;
+            let _ = event.set(ev);
+        }
+    }
+}
+
+struct CommandPreprocessHandler;
+
+impl EventHandler<PlayerCommandPreprocessEvent> for CommandPreprocessHandler {
+    async fn handle(&self, server_ref: Server, event: EventRef<'_, PlayerCommandPreprocessEvent>) {
+        let Ok(mut ev) = event.get() else { return };
+        let player_id = ev.player.get_id();
+        let key = uuid_key(player_id);
+        if !is_in_trade(&key) {
+            return;
+        }
+        if !is_allowed_trade_command(&ev.command) {
+            ev.cancelled = true;
+            let _ = event.set(ev);
+            if let Some(player) = server_ref.get_player_by_uuid(player_id) {
+                let lang = current_config().map(|c| c.lang).unwrap_or(Lang::En);
+                player.send_system_message(
+                    rgb_text(
+                        tr(
+                            lang,
+                            "Commands are disabled during a trade. Use /trade cancel first.",
+                            "Perintah dimatikan saat trade berlangsung. Gunakan /trade cancel dulu.",
+                        ),
+                        COLOR_WARN,
+                    ),
+                    false,
+                );
+            }
+        }
+    }
+}
+
+struct EntityPickupItemHandler;
+
+impl EventHandler<EntityPickupItemEvent> for EntityPickupItemHandler {
+    async fn handle(&self, server_ref: Server, event: EventRef<'_, EntityPickupItemEvent>) {
+        if ACTIVE_TRADE_COUNT.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let Ok(mut ev) = event.get() else { return };
+        let entity_id = i64::from(ev.entity_id);
+        let trading_uuids: Vec<Uuid> = STATE
+            .lock()
+            .ok()
+            .map(|st| {
+                st.sessions
+                    .values()
+                    .flat_map(|s| [s.a.uuid, s.b.uuid])
+                    .collect()
+            })
+            .unwrap_or_default();
+        let is_trading_entity = trading_uuids.into_iter().any(|uid| {
+            server_ref
+                .get_player_by_uuid(uid)
+                .is_some_and(|p| i64::from(p.as_entity().get_id()) == entity_id)
+        });
+        if is_trading_entity {
             ev.cancelled = true;
             let _ = event.set(ev);
         }
@@ -1918,18 +2695,29 @@ impl EventHandler<InventoryCloseEvent> for InventoryCloseHandler {
     async fn handle(&self, server_ref: Server, event: EventRef<'_, InventoryCloseEvent>) {
         let Ok(ev) = event.get() else { return };
         let key = uuid_key(ev.player.get_id());
-        let sid = STATE
-            .lock()
-            .ok()
-            .and_then(|st| st.player_session.get(&key).copied());
-        if let Some(sid) = sid {
-            let cfg = current_config();
+        let sid_opt = STATE.lock().ok().and_then(|st| {
+            let sid = *st.player_session.get(&key)?;
+            let side = st.sessions.get(&sid)?.side(&key)?;
+            if side.opening {
+                return None;
+            }
+            if ev.window_type.is_some() && ev.window_type != Some(Screen::Generic9x6) {
+                return None;
+            }
+            Some(sid)
+        });
+        if let Some(sid) = sid_opt {
+            let lang = current_config().map(|c| c.lang).unwrap_or(Lang::En);
             cancel_session(
                 &server_ref,
                 sid,
-                &match cfg.lang {
-                    Lang::En => format!("Trade cancelled: {} closed the menu.", ev.player.get_name()),
-                    Lang::Id => format!("Trade dibatalkan: {} menutup menu.", ev.player.get_name()),
+                &match lang {
+                    Lang::En => {
+                        format!("Trade cancelled: {} closed the menu.", ev.player.get_name())
+                    }
+                    Lang::Id => {
+                        format!("Trade dibatalkan: {} menutup menu.", ev.player.get_name())
+                    }
                 },
                 Some(key),
             )
@@ -1945,8 +2733,23 @@ async fn cancel_if_trading(server_ref: &Server, player: &Player, en: &str, id: &
         .ok()
         .and_then(|st| st.player_session.get(&key).copied());
     if let Some(sid) = sid {
-        let cfg = current_config();
-        cancel_session(server_ref, sid, tr(cfg.lang, en, id), None).await;
+        let lang = current_config().map(|c| c.lang).unwrap_or(Lang::En);
+        cancel_session(server_ref, sid, tr(lang, en, id), None).await;
+    }
+}
+
+fn prune_incoming_for_key(key: &UuidKey) {
+    if let Ok(mut st) = STATE.lock() {
+        st.incoming.remove(key);
+        for list in st.incoming.values_mut() {
+            list.retain(|r| &r.from_key != key);
+        }
+        st.incoming.retain(|_, list| !list.is_empty());
+        // Keep last_request_sent so relogging does not bypass request_cooldown_secs.
+        let now = now_unix_secs();
+        let cooldown = current_config().map(|c| c.request_cooldown_secs).unwrap_or(60);
+        st.last_request_sent
+            .retain(|_, &mut last| now.saturating_sub(last) < cooldown);
     }
 }
 
@@ -1956,14 +2759,7 @@ impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
     async fn handle(&self, server_ref: Server, event: EventRef<'_, PlayerLeaveEvent>) {
         let Ok(ev) = event.get() else { return };
         let key = uuid_key(ev.player.get_id());
-        if let Ok(mut st) = STATE.lock() {
-            st.incoming.remove(&key);
-            for list in st.incoming.values_mut() {
-                list.retain(|r| r.from_key != key);
-            }
-            st.incoming.retain(|_, list| !list.is_empty());
-            st.last_request_sent.remove(&key);
-        }
+        prune_incoming_for_key(&key);
         cancel_if_trading(
             &server_ref,
             &ev.player,
@@ -1979,6 +2775,8 @@ struct KickHandler;
 impl EventHandler<PlayerKickEvent> for KickHandler {
     async fn handle(&self, server_ref: Server, event: EventRef<'_, PlayerKickEvent>) {
         let Ok(ev) = event.get() else { return };
+        let key = uuid_key(ev.player.get_id());
+        prune_incoming_for_key(&key);
         cancel_if_trading(
             &server_ref,
             &ev.player,
@@ -2009,7 +2807,7 @@ struct WorldChangeHandler;
 impl EventHandler<PlayerChangeWorldEvent> for WorldChangeHandler {
     async fn handle(&self, server_ref: Server, event: EventRef<'_, PlayerChangeWorldEvent>) {
         let Ok(ev) = event.get() else { return };
-        if current_config().same_world_only {
+        if current_config().is_some_and(|c| c.same_world_only) {
             cancel_if_trading(
                 &server_ref,
                 &ev.player,
@@ -2026,7 +2824,12 @@ struct TeleportHandler;
 impl EventHandler<PlayerTeleportEvent> for TeleportHandler {
     async fn handle(&self, server_ref: Server, event: EventRef<'_, PlayerTeleportEvent>) {
         let Ok(ev) = event.get() else { return };
-        let cfg = current_config();
+        if ev.cancelled {
+            return;
+        }
+        let Some(cfg) = current_config() else {
+            return;
+        };
         let key = uuid_key(ev.player.get_id());
         let partner_id = STATE.lock().ok().and_then(|st| {
             let sid = st.player_session.get(&key)?;
@@ -2062,6 +2865,88 @@ impl EventHandler<PlayerTeleportEvent> for TeleportHandler {
     }
 }
 
+fn build_suggestions(
+    req: &SuggestionRequest,
+    candidates: impl IntoIterator<Item = String>,
+) -> CommandSuggestions {
+    let end = (req.cursor as usize).min(req.input.len());
+    let start = (req.start as usize).min(end);
+    let typed = req
+        .input
+        .get(start..end)
+        .unwrap_or(&req.remaining)
+        .trim()
+        .to_ascii_lowercase();
+    let mut seen = HashSet::new();
+    let mut values: Vec<String> = Vec::new();
+    for val in candidates {
+        let lower = val.to_ascii_lowercase();
+        if (typed.is_empty() || lower.starts_with(&typed)) && seen.insert(lower) {
+            values.push(val);
+        }
+    }
+    values.sort_by_key(|a| a.to_ascii_lowercase());
+    values.truncate(64);
+    CommandSuggestions {
+        start: req.start,
+        length: end.saturating_sub(start) as u32,
+        values: values
+            .into_iter()
+            .map(|value| CommandSuggestion {
+                value,
+                tooltip: None,
+            })
+            .collect(),
+    }
+}
+
+struct TradeOnlineSuggest;
+impl CommandSuggestionHandler for TradeOnlineSuggest {
+    async fn suggest(
+        &self,
+        sender: CommandSender,
+        server_ref: Server,
+        request: SuggestionRequest,
+    ) -> CommandSuggestions {
+        let self_name = sender.get_name();
+        let names = server_ref
+            .get_all_players()
+            .into_iter()
+            .map(|p| p.get_name())
+            .filter(|n| !n.eq_ignore_ascii_case(&self_name));
+        build_suggestions(&request, names)
+    }
+}
+
+struct TradeIncomingSuggest;
+impl CommandSuggestionHandler for TradeIncomingSuggest {
+    async fn suggest(
+        &self,
+        sender: CommandSender,
+        _server: Server,
+        request: SuggestionRequest,
+    ) -> CommandSuggestions {
+        let Some(player) = sender.as_player() else {
+            return build_suggestions(&request, std::iter::empty());
+        };
+        let key = uuid_key(player.get_id());
+        let now = now_unix_secs();
+        let cooldown = current_config().map(|c| c.request_cooldown_secs).unwrap_or(60);
+        let names: Vec<String> = STATE
+            .lock()
+            .ok()
+            .map(|mut st| {
+                purge_expired_requests(&mut st, now, cooldown);
+                st.incoming
+                    .get(&key)
+                    .map(|list| list.iter().map(|r| r.from_name.clone()).collect())
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        build_suggestions(&request, names)
+    }
+}
+
 struct NxTradePlugin;
 
 impl Plugin for NxTradePlugin {
@@ -2081,6 +2966,18 @@ impl Plugin for NxTradePlugin {
     }
 
     async fn on_load(&self, context: Context) -> Result<()> {
+        // Fallback runtime check if the loader does not reject missing metadata dependencies.
+        if !context
+            .get_server()
+            .get_all_permissions()
+            .iter()
+            .any(|p| p.node == "nxcore:use")
+        {
+            return Err(
+                "NXTrade requires NXCore (nxcore.wasm). Place nxcore.wasm in plugins/ and restart the server."
+                    .to_string(),
+            );
+        }
         let data_dir = PathBuf::from(context.get_data_folder());
         if let Ok(mut slot) = DATA_DIR.lock() {
             *slot = Some(data_dir.clone());
@@ -2088,10 +2985,15 @@ impl Plugin for NxTradePlugin {
         match load_or_create_config(&data_dir) {
             Ok(cfg) => {
                 if let Ok(mut slot) = CONFIG.lock() {
-                    *slot = cfg;
+                    *slot = Arc::new(cfg);
                 }
             }
-            Err(err) => warn!("{err} (path: {}); using default config.", data_dir.display()),
+            Err(err) => {
+                return Err(format!(
+                    "Failed to load NXTrade config.toml (path: {}): {err}",
+                    data_dir.display()
+                ));
+            }
         }
 
         context.register_permission(&Permission {
@@ -2110,12 +3012,15 @@ impl Plugin for NxTradePlugin {
         let names = vec!["nxtrade".to_string(), "trade".to_string()];
         let accept_target =
             CommandNode::argument("player", &ArgumentType::String(StringType::SingleWord))
+                .suggest(TradeIncomingSuggest)
                 .execute(TradeAcceptCmd { with_player: true });
         let deny_target =
             CommandNode::argument("player", &ArgumentType::String(StringType::SingleWord))
+                .suggest(TradeIncomingSuggest)
                 .execute(TradeDenyCmd { with_player: true });
         let send_target =
             CommandNode::argument("player", &ArgumentType::String(StringType::SingleWord))
+                .suggest(TradeOnlineSuggest)
                 .execute(TradeSendCmd);
 
         let cmd = Command::new(&names, "Open safe player-to-player trading")
@@ -2133,10 +3038,7 @@ impl Plugin for NxTradePlugin {
             .then(CommandNode::literal("version").execute(TradeVersionCmd))
             .then(CommandNode::literal("ver").execute(TradeVersionCmd))
             .then(CommandNode::literal("help").execute(TradeHelpCmd))
-            .then(
-                CommandNode::literal("admin")
-                    .then(CommandNode::literal("reload").execute(TradeAdminReloadCmd)),
-            )
+            .then(CommandNode::literal("reload").execute(TradeAdminReloadCmd))
             .then(send_target)
             .execute(TradeHelpCmd);
         context.register_command(cmd, PERM_USE.to_string()).await;
@@ -2148,6 +3050,31 @@ impl Plugin for NxTradePlugin {
         );
         context.register_event_handler::<InventoryDragEvent, _>(
             InventoryDragHandler,
+            EventPriority::High,
+            true,
+        );
+        context.register_event_handler::<InventoryInteractEvent, _>(
+            InventoryInteractHandler,
+            EventPriority::High,
+            true,
+        );
+        context.register_event_handler::<InventoryOpenEvent, _>(
+            InventoryOpenHandler,
+            EventPriority::High,
+            true,
+        );
+        context.register_event_handler::<PlayerInteractEvent, _>(
+            PlayerInteractHandler,
+            EventPriority::High,
+            true,
+        );
+        context.register_event_handler::<PlayerCommandPreprocessEvent, _>(
+            CommandPreprocessHandler,
+            EventPriority::High,
+            true,
+        );
+        context.register_event_handler::<EntityPickupItemEvent, _>(
+            EntityPickupItemHandler,
             EventPriority::High,
             true,
         );
@@ -2193,24 +3120,36 @@ impl Plugin for NxTradePlugin {
         );
 
         info!(
-            "NXTrade v{PLUGIN_VERSION} (build {PLUGIN_BUILD}) by {PLUGIN_AUTHOR} loaded (requires NXCore; anti-dupe read-only GUI). Run /nxtrade help in-game."
+            "NXTrade v{PLUGIN_VERSION} by {PLUGIN_AUTHOR} loaded (requires NXCore; anti-dupe read-only GUI). Run /nxtrade help in-game."
         );
         Ok(())
     }
 
-    async fn on_unload(&self, _context: Context) -> Result<()> {
-        let cleared = if let Ok(mut st) = STATE.lock() {
+    async fn on_unload(&self, context: Context) -> Result<()> {
+        let server_ref = context.get_server();
+        let (cleared, player_uuids): (usize, Vec<Uuid>) = if let Ok(mut st) = STATE.lock() {
             let count = st.sessions.len();
+            let uuids = st
+                .sessions
+                .values()
+                .flat_map(|s| [s.a.uuid, s.b.uuid])
+                .collect();
             st.sessions.clear();
             st.player_session.clear();
             st.incoming.clear();
             st.last_request_sent.clear();
-            count
+            sync_active_count(&st);
+            (count, uuids)
         } else {
-            0
+            (0, Vec::new())
         };
+        for uid in player_uuids {
+            if let Some(player) = server_ref.get_player_by_uuid(uid) {
+                player.close_inventory().await;
+            }
+        }
         if cleared > 0 {
-            warn!("NXTrade unloaded with {cleared} active session(s) cleared.");
+            warn!("NXTrade unloaded with {cleared} active session(s) closed and cleared.");
         }
         Ok(())
     }

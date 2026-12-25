@@ -27,6 +27,8 @@ jobs:
           /tmp/trade_test
           rustc --edition=2024 --test src/config.rs -o /tmp/cfg_test
           /tmp/cfg_test
+          rustc --edition=2024 --test src/richtext.rs -o /tmp/rt_test
+          /tmp/rt_test
 
       - name: Build WASM release
         run: cargo build --release --target wasm32-wasip3

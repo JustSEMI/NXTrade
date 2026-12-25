@@ -16,11 +16,11 @@ Alias: `/nxtrade`, `/trade`
 - `/nxtrade accept [player]` / `/nxtrade deny [player]`: menerima atau menolak permintaan
 - `/nxtrade cancel`: membatalkan permintaan atau trade yang sedang berjalan
 - `/nxtrade version` (`/nxtrade ver`) / `/nxtrade help`: menampilkan versi atau bantuan
-- `/nxtrade admin reload`: memuat ulang `config.toml` (OP atau konsol)
+- `/nxtrade reload`: memuat ulang `config.toml` (OP atau konsol)
 
 ## Config
 
-Dibuat otomatis di `plugins/data/nxtrade/config.toml`. Bahasa default adalah `lang = "en"` (ubah ke `"id"` untuk Bahasa Indonesia). Atur batas waktu, durasi hitung mundur, jarak/dunia, blokir Creative, toggle shulker box, blacklist item, dan audit log, lalu jalankan `/trade admin reload`.
+Dibuat otomatis di `plugins/data/nxtrade/config.toml`. Bahasa default adalah `lang = "en"` (ubah ke `"id"` untuk Bahasa Indonesia). Atur batas waktu, durasi hitung mundur, jarak/dunia, blokir Creative, toggle shulker box, blacklist item, dan audit log, lalu jalankan `/trade reload`.
 
 ## Instalasi
 

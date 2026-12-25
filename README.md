@@ -16,11 +16,11 @@ Aliases: `/nxtrade`, `/trade`
 - `/nxtrade accept [player]` / `/nxtrade deny [player]`: accept or decline a request
 - `/nxtrade cancel`: cancel an outgoing request or active trade
 - `/nxtrade version` (`/nxtrade ver`) / `/nxtrade help`: show version or help
-- `/nxtrade admin reload`: reload `config.toml` (OP or console)
+- `/nxtrade reload`: reload `config.toml` (OP or console)
 
 ## Config
 
-Generated at `plugins/data/nxtrade/config.toml`. Defaults to `lang = "en"` (set `"id"` for Indonesian). Configure timeouts, countdown seconds, distance/world rules, Creative block, shulker toggle, blacklisted items, and audit logging, then run `/trade admin reload`.
+Generated at `plugins/data/nxtrade/config.toml`. Defaults to `lang = "en"` (set `"id"` for Indonesian). Configure timeouts, countdown seconds, distance/world rules, Creative block, shulker toggle, blacklisted items, and audit logging, then run `/trade reload`.
 
 ## Install
 
