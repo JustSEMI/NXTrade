@@ -60,7 +60,7 @@ jobs:
           make_latest: "true"
           generate_release_notes: true
           body: |
-            Automated WASM build for Pumpkin `0.3.0+`. Requires `nxcore.wasm`.
+            Automated WASM build for Pumpkin `0.3.1+` (Plugin API `0.2.1`). Requires `nxcore.wasm`.
 
             - Commit: `${{ github.sha }}`
             - Artifact: `nxtrade.wasm`

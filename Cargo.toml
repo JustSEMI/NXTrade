@@ -1,6 +1,6 @@
 [package]
 name = "nxtrade"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 authors = ["JustSEMI"]
 description = "Anti-dupe player-to-player item trading plugin (requires NXCore) for Pumpkin with read-only Chest GUI, NBT fingerprint checks, countdown lock, and audit log."
@@ -12,7 +12,7 @@ categories = ["games"]
 crate-type = ["cdylib"]
 
 [dependencies]
-pumpkin-plugin-api = "0.3.0"
+pumpkin-plugin-api = { git = "https://github.com/Pumpkin-MC/Pumpkin", tag = "0.3.1+26.4.1-26.70" }
 tracing = "0.1"
 
 [profile.release]
