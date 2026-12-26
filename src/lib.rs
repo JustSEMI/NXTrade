@@ -52,8 +52,21 @@ type UuidKey = (u64, u64);
 
 const PLUGIN_AUTHOR: &str = "JustSEMI";
 const PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
-const PERM_USE: &str = "nxtrade:use";
-const PERM_ADMIN: &str = "nxtrade:admin";
+const PERM_ROOT: &str = "nxtrade:command";
+const PERM_SEND: &str = "nxtrade:command.send";
+const PERM_ACCEPT: &str = "nxtrade:command.accept";
+const PERM_DENY: &str = "nxtrade:command.deny";
+const PERM_CANCEL: &str = "nxtrade:command.cancel";
+const PERM_HELP: &str = "nxtrade:command.help";
+const PERM_RELOAD: &str = "nxtrade:command.reload";
+
+async fn require_perm(sender: &CommandSender, node: &str) -> std::result::Result<(), CommandError> {
+    if sender.is_console() || sender.has_permission(node.to_string()).await {
+        Ok(())
+    } else {
+        Err(CommandError::PermissionDenied)
+    }
+}
 const MAX_NBT_FP_DEPTH: usize = 64;
 const MAX_NBT_VISITED_NODES: usize = 8_192;
 const MAX_AUDIT_LOG_BYTES: u64 = 2 * 1024 * 1024;
@@ -1632,6 +1645,7 @@ impl CommandHandler for TradeSendCmd {
         server_ref: Server,
         args: ConsumedArgs,
     ) -> std::result::Result<i32, CommandError> {
+        require_perm(&sender, PERM_SEND).await?;
         let Some(cfg) = current_config() else {
             return Err(CommandError::CommandFailed(rgb_text(
                 "NXTrade configuration state is unavailable.",
@@ -1765,6 +1779,7 @@ impl CommandHandler for TradeAcceptCmd {
         server_ref: Server,
         args: ConsumedArgs,
     ) -> std::result::Result<i32, CommandError> {
+        require_perm(&sender, PERM_ACCEPT).await?;
         let Some(cfg) = current_config() else {
             return Err(CommandError::CommandFailed(rgb_text(
                 "NXTrade configuration state is unavailable.",
@@ -1924,6 +1939,7 @@ impl CommandHandler for TradeDenyCmd {
         server_ref: Server,
         args: ConsumedArgs,
     ) -> std::result::Result<i32, CommandError> {
+        require_perm(&sender, PERM_DENY).await?;
         let Some(cfg) = current_config() else {
             return Err(CommandError::CommandFailed(rgb_text(
                 "NXTrade configuration state is unavailable.",
@@ -2016,6 +2032,7 @@ impl CommandHandler for TradeCancelCmd {
         server_ref: Server,
         _args: ConsumedArgs,
     ) -> std::result::Result<i32, CommandError> {
+        require_perm(&sender, PERM_CANCEL).await?;
         let lang = current_config().map(|c| c.lang).unwrap_or(Lang::En);
         let Some(player) = sender.as_player() else {
             return Err(CommandError::CommandFailed(rgb_text(
@@ -2077,6 +2094,7 @@ impl CommandHandler for TradeVersionCmd {
         _server: Server,
         _args: ConsumedArgs,
     ) -> std::result::Result<i32, CommandError> {
+        require_perm(&sender, PERM_HELP).await?;
         let lang = current_config().map(|c| c.lang).unwrap_or(Lang::En);
         sender.send_message(
             styled_text(
@@ -2106,6 +2124,7 @@ impl CommandHandler for TradeHelpCmd {
         _server: Server,
         _args: ConsumedArgs,
     ) -> std::result::Result<i32, CommandError> {
+        require_perm(&sender, PERM_HELP).await?;
         let lang = current_config().map(|c| c.lang).unwrap_or(Lang::En);
         sender.send_message(
             TextComponent::text(&format!("NXTrade v{PLUGIN_VERSION}"))
@@ -2136,7 +2155,7 @@ impl CommandHandler for TradeHelpCmd {
         for line in lines {
             sender.send_message(rgb_text(line, COLOR_CREAM));
         }
-        if sender.is_console() || sender.has_permission(PERM_ADMIN.to_string()).await {
+        if sender.is_console() || sender.has_permission(PERM_RELOAD.to_string()).await {
             sender.send_message(rgb_text("/nxtrade reload", COLOR_MUTED));
         }
         Ok(1)
@@ -2152,7 +2171,7 @@ impl CommandHandler for TradeAdminReloadCmd {
         _server: Server,
         _args: ConsumedArgs,
     ) -> std::result::Result<i32, CommandError> {
-        if !sender.is_console() && !sender.has_permission(PERM_ADMIN.to_string()).await {
+        if !sender.is_console() && !sender.has_permission(PERM_RELOAD.to_string()).await {
             return Err(CommandError::PermissionDenied);
         }
         let lang = current_config().map(|c| c.lang).unwrap_or(Lang::En);
@@ -2971,7 +2990,7 @@ impl Plugin for NxTradePlugin {
             .get_server()
             .get_all_permissions()
             .iter()
-            .any(|p| p.node == "nxcore:use")
+            .any(|p| p.node.starts_with("nxcore:"))
         {
             return Err(
                 "NXTrade requires NXCore (nxcore.wasm). Place nxcore.wasm in plugins/ and restart the server."
@@ -2996,18 +3015,22 @@ impl Plugin for NxTradePlugin {
             }
         }
 
-        context.register_permission(&Permission {
-            node: PERM_USE.to_string(),
-            description: "Send and accept NXTrade item trades".to_string(),
-            default: PermissionDefault::Allow,
-            children: Vec::new(),
-        })?;
-        context.register_permission(&Permission {
-            node: PERM_ADMIN.to_string(),
-            description: "Reload NXTrade config".to_string(),
-            default: PermissionDefault::Op(PermissionLevel::Two),
-            children: Vec::new(),
-        })?;
+        for (node, description, default) in [
+            (PERM_ROOT, "Access /nxtrade root command", PermissionDefault::Allow),
+            (PERM_SEND, "Use /trade <player> to send trade requests", PermissionDefault::Allow),
+            (PERM_ACCEPT, "Use /trade accept", PermissionDefault::Allow),
+            (PERM_DENY, "Use /trade deny", PermissionDefault::Allow),
+            (PERM_CANCEL, "Use /trade cancel", PermissionDefault::Allow),
+            (PERM_HELP, "Use /trade help and /trade version", PermissionDefault::Allow),
+            (PERM_RELOAD, "Use /trade reload", PermissionDefault::Op(PermissionLevel::Two)),
+        ] {
+            context.register_permission(&Permission {
+                node: node.to_string(),
+                description: description.to_string(),
+                default,
+                children: Vec::new(),
+            })?;
+        }
 
         let names = vec!["nxtrade".to_string(), "trade".to_string()];
         let accept_target =
@@ -3041,7 +3064,7 @@ impl Plugin for NxTradePlugin {
             .then(CommandNode::literal("reload").execute(TradeAdminReloadCmd))
             .then(send_target)
             .execute(TradeHelpCmd);
-        context.register_command(cmd, PERM_USE.to_string()).await;
+        context.register_command(cmd, PERM_ROOT.to_string()).await;
 
         context.register_event_handler::<InventoryClickEvent, _>(
             InventoryClickHandler,

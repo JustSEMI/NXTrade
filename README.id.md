@@ -5,7 +5,7 @@
 Plugin trade item antar pemain anti-dupe untuk Pumpkin `0.3.0+`, dibuat oleh **JustSEMI**. Wajib menggunakan **`NXCore`**.
 
 - Lisensi: MIT | Target: `wasm32-wasip3`
-- Izin: `nxtrade:use` (default allow), `nxtrade:admin` (OP level 2)
+- Izin: `nxtrade:command` (default allow), `nxtrade:command.send` (allow), `nxtrade:command.accept` (allow), `nxtrade:command.deny` (allow), `nxtrade:command.cancel` (allow), `nxtrade:command.help` (allow), `nxtrade:command.reload` (OP level 2)
 - Proteksi: GUI `9x6` read-only dengan reservasi slot (item tidak ditaruh ke peti bersama), pemblokiran klik/drag/drop/swap selama trade, verifikasi fingerprint NBT sebelum transfer, hitung mundur kunci setelah kedua pemain siap, rollback otomatis jika pengosongan slot gagal, dan log audit di `trade.log`.
 
 ## Perintah
